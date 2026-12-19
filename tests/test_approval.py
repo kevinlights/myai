@@ -17,13 +17,13 @@ def make_approver(answer=None, *, error=None):
     return ConsoleApprover(input_fn=fake_input, output_fn=outputs.append), outputs, prompts
 
 
-@pytest.mark.parametrize("answer", ["y", "Y", "yes", " YES "])
+@pytest.mark.parametrize("answer", ["y", "Y", "yes", " YES ", "", "   "])
 def test_approve(answer):
     approver, _, _ = make_approver(answer)
     assert approver.request(REQUEST).kind is DecisionKind.APPROVE
 
 
-@pytest.mark.parametrize("answer", ["n", "N", "no", "", "   "])
+@pytest.mark.parametrize("answer", ["n", "N", "no", " NO "])
 def test_cancel(answer):
     approver, _, _ = make_approver(answer)
     assert approver.request(REQUEST).kind is DecisionKind.CANCEL
@@ -49,7 +49,10 @@ def test_renders_tool_details():
     text = "\n".join(outputs)
     assert "需要确认：bash" in text
     assert "$ ls -la" in text
-    assert any("确认执行" in line and "取消执行" in line and "回复 AI" in line for line in outputs)
+    assert any(
+        "回车" in line and "确认执行" in line and "取消执行" in line and "回复 AI" in line
+        for line in outputs
+    )
     assert prompts == ["  请选择 > "]
 
 

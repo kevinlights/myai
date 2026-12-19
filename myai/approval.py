@@ -35,7 +35,7 @@ class Approver(Protocol):
 
 
 class ConsoleApprover:
-    """在终端中询问用户：y 允许，n 取消，其他非空输入作为提示回复 AI。"""
+    """在终端中询问用户：回车或 y 允许（回车为默认），n 取消，其他非空输入作为提示回复 AI。"""
 
     def __init__(
         self,
@@ -53,8 +53,9 @@ class ConsoleApprover:
         except (EOFError, KeyboardInterrupt):
             self._output("")
             return ApprovalDecision(DecisionKind.CANCEL)
+        # 直接回车表示采用默认选项：允许执行
         if not answer:
-            return ApprovalDecision(DecisionKind.CANCEL)
+            return ApprovalDecision(DecisionKind.APPROVE)
         choice = answer.lower()
         if choice in {"y", "yes"}:
             return ApprovalDecision(DecisionKind.APPROVE)
@@ -75,7 +76,7 @@ class ConsoleApprover:
         lines.extend(
             [
                 "──────────────────────────────────────────────────────────────",
-                "  [y] 确认执行   [n] 取消执行   输入其他内容：取消并回复 AI",
+                "  [回车/y] 确认执行   [n] 取消执行   输入其他内容：取消并回复 AI",
             ]
         )
         return lines
