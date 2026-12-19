@@ -457,9 +457,13 @@ class RecordingReporter:
     def __init__(self):
         self.events = []
         self.tool_events = []
+        self.reasoning = []
 
     def on_model_start(self, turn):
         self.events.append(("start", turn))
+
+    def on_reasoning(self, delta):
+        self.reasoning.append(delta)
 
     def on_model_end(self, turn, info):
         self.events.append(("end", turn, info))
@@ -474,6 +478,39 @@ class FailingModel:
 
     def chat(self, messages, tools):
         raise self.error
+
+
+class StreamingModel:
+    def __init__(self, response, deltas):
+        self.response = response
+        self.deltas = deltas
+        self.calls = 0
+
+    def chat(self, messages, tools):
+        raise AssertionError("流式模型应调用 stream_chat")
+
+    def stream_chat(self, messages, tools, *, on_reasoning=None):
+        self.calls += 1
+        for delta in self.deltas:
+            if on_reasoning is not None:
+                on_reasoning(delta)
+        return self.response
+
+
+def test_agent_streams_reasoning_deltas_to_reporter():
+    model = StreamingModel(
+        ModelResponse(content="完成", reasoning="".join(["先思考", "再回答"])),
+        ["先思考", "再回答"],
+    )
+    reporter = RecordingReporter()
+    agent = Agent(model, [], FakeApprover(), reporter=reporter)
+
+    assert agent.run("问题") == "完成"
+    assert model.calls == 1
+    assert reporter.reasoning == ["先思考", "再回答"]
+    assert reporter.events[0] == ("start", 1)
+    assert reporter.events[1][0] == "end"
+    assert reporter.events[1][2].reasoning == "先思考再回答"
 
 
 def test_reporter_receives_model_call_lifecycle(tmp_path):

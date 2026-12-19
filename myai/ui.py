@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import sys
 import threading
 import time
+import unicodedata
 from typing import IO, TYPE_CHECKING, Literal
 
-from .config import DEFAULT_TOOL_OUTPUT_LINES
+from .config import DEFAULT_THINKING_PREVIEW_CHARS, DEFAULT_TOOL_OUTPUT_LINES
 from .usage import UsageStats, format_usage
 
 if TYPE_CHECKING:
@@ -231,10 +233,22 @@ class ThinkingSpinner:
     FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
     INTERVAL = 0.1
 
-    def __init__(self, style: Style, stream: IO[str], *, animate: bool) -> None:
+    def __init__(
+        self,
+        style: Style,
+        stream: IO[str],
+        *,
+        animate: bool,
+        preview_chars: int = DEFAULT_THINKING_PREVIEW_CHARS,
+    ) -> None:
+        if preview_chars < 0:
+            raise ValueError("preview_chars 不能为负数")
         self._style = style
         self._stream = stream
         self._animate = animate
+        self._preview_chars = preview_chars
+        self._reasoning_tail = ""
+        self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._started = 0.0
@@ -243,6 +257,8 @@ class ThinkingSpinner:
     def start(self, turn: int) -> None:
         self._turn = turn
         self._started = time.perf_counter()
+        with self._lock:
+            self._reasoning_tail = ""
         if not self._animate:
             return
         self._stop.clear()
@@ -258,18 +274,88 @@ class ThinkingSpinner:
             self._stream.write("\r\x1b[2K")
             self._stream.flush()
 
+    def update_reasoning(self, delta: str) -> None:
+        """记录流式思考增量，只保留最后 preview_chars 个字符用于预览。"""
+        if self._preview_chars <= 0 or not delta:
+            return
+        with self._lock:
+            self._reasoning_tail = (self._reasoning_tail + delta)[-self._preview_chars :]
+
     def _run(self) -> None:
         index = 0
         while not self._stop.wait(self.INTERVAL):
             index = (index + 1) % len(self.FRAMES)
             self._render(self.FRAMES[index])
 
+    def _preview(self) -> str:
+        if self._preview_chars <= 0:
+            return ""
+        with self._lock:
+            tail = self._reasoning_tail
+        return _sanitize_preview(tail)
+
     def _render(self, frame: str) -> None:
         elapsed = time.perf_counter() - self._started
         round_text = f"（第 {self._turn} 轮）" if self._turn > 1 else ""
-        text = f"{frame} 思考中{round_text}… {elapsed:.1f}s"
-        self._stream.write(f"\r\x1b[2K{self._style.thinking(f'{ICON_THINK} {text}')}")
+        status = f"{ICON_THINK} {frame} 思考中{round_text}… {elapsed:.1f}s"
+        line = self._style.thinking(status)
+        preview = self._preview()
+        if preview:
+            width = _terminal_width()
+            status_width = _display_width(status)
+            available = width - status_width - 2
+            if available > 0:
+                shown = _tail_by_width(preview, available)
+                gap = max(1, width - status_width - _display_width(shown) - 1)
+                line = f"{line}{' ' * gap}{self._style.muted(shown)}"
+        self._stream.write(f"\r\x1b[2K{line}")
         self._stream.flush()
+
+
+def _terminal_width() -> int:
+    return max(1, shutil.get_terminal_size((80, 24)).columns)
+
+
+def _display_width(text: str) -> int:
+    width = 0
+    for char in text:
+        if unicodedata.combining(char):
+            continue
+        width += 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+    return width
+
+
+def _tail_by_width(text: str, max_width: int) -> str:
+    """从末尾截取不超过 max_width 显示宽度的文本。"""
+    if max_width <= 0:
+        return ""
+    if _display_width(text) <= max_width:
+        return text
+    kept: list[str] = []
+    used = 0
+    for char in reversed(text):
+        if unicodedata.combining(char):
+            char_width = 0
+        else:
+            char_width = 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+        if used + char_width > max_width:
+            break
+        kept.append(char)
+        used += char_width
+    return "".join(reversed(kept))
+
+
+def _sanitize_preview(text: str) -> str:
+    """把思考预览压成单行并去除控制字符，避免破坏终端状态条。"""
+    chars: list[str] = []
+    for char in text:
+        if char.isspace():
+            chars.append(" ")
+        elif unicodedata.category(char)[0] == "C":
+            continue
+        else:
+            chars.append(char)
+    return " ".join("".join(chars).split())
 
 
 class ConsoleReporter:
@@ -281,16 +367,27 @@ class ConsoleReporter:
         stream: IO[str] | None = None,
         *,
         tool_output_lines: int = DEFAULT_TOOL_OUTPUT_LINES,
+        thinking_preview_chars: int = DEFAULT_THINKING_PREVIEW_CHARS,
     ) -> None:
         if tool_output_lines < 0:
             raise ValueError("tool_output_lines 不能为负数")
+        if thinking_preview_chars < 0:
+            raise ValueError("thinking_preview_chars 不能为负数")
         self._style = style
         self._stream = stream if stream is not None else sys.stdout
         self._tool_output_lines = tool_output_lines
-        self._spinner = ThinkingSpinner(style, self._stream, animate=_is_tty(self._stream))
+        self._spinner = ThinkingSpinner(
+            style,
+            self._stream,
+            animate=_is_tty(self._stream),
+            preview_chars=thinking_preview_chars,
+        )
 
     def on_model_start(self, turn: int) -> None:
         self._spinner.start(turn)
+
+    def on_reasoning(self, delta: str) -> None:
+        self._spinner.update_reasoning(delta)
 
     def on_model_end(self, turn: int, info: ModelCallInfo) -> None:
         self._spinner.stop()

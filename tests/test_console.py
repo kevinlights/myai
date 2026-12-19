@@ -171,3 +171,102 @@ def test_tty_escape_cancel_with_ansi_prompt(monkeypatch):
         read_line(colored, escape_cancels=True)
     assert isinstance(captured["message"], ANSI)
     assert captured["message"].value == colored
+
+
+def test_multiline_tty_bindings_enter_submits_and_shift_enter_inserts_newline(
+    monkeypatch,
+):
+    import prompt_toolkit
+    from prompt_toolkit.keys import Keys
+
+    monkeypatch.setattr("sys.stdin", FakeTTY())
+    monkeypatch.setattr("sys.stdout", FakeTTY())
+    captured = {}
+
+    def fake_prompt(message, **kwargs):
+        captured["message"] = message
+        captured.update(kwargs)
+        return "第一行\n第二行"
+
+    monkeypatch.setattr(prompt_toolkit, "prompt", fake_prompt)
+
+    assert read_line("你 > ", multiline=True) == "第一行\n第二行"
+    assert captured["message"] == "你 > "
+    assert captured["multiline"] is True
+
+    bindings = captured["key_bindings"].bindings
+    enter = [b for b in bindings if b.keys == (Keys.ControlM,)]
+    shift_enter = [b for b in bindings if b.keys == (Keys.Escape, Keys.ControlM)]
+    assert enter and shift_enter
+
+    class FakeBuffer:
+        def __init__(self):
+            self.accepted = False
+            self.inserted = []
+
+        def validate_and_handle(self):
+            self.accepted = True
+
+        def insert_text(self, text):
+            self.inserted.append(text)
+
+    class FakeEvent:
+        def __init__(self):
+            self.current_buffer = FakeBuffer()
+
+    submit_event = FakeEvent()
+    enter[0].handler(submit_event)
+    assert submit_event.current_buffer.accepted is True
+
+    newline_event = FakeEvent()
+    shift_enter[0].handler(newline_event)
+    assert newline_event.current_buffer.inserted == ["\n"]
+
+
+def test_multiline_patches_shift_enter_sequences_and_restores(monkeypatch):
+    import prompt_toolkit
+    from prompt_toolkit.input.ansi_escape_sequences import ANSI_SEQUENCES
+    from prompt_toolkit.keys import Keys
+
+    monkeypatch.setattr("sys.stdin", FakeTTY())
+    monkeypatch.setattr("sys.stdout", FakeTTY())
+    original = ANSI_SEQUENCES.get("\x1b[13;2u")
+    original_modify = ANSI_SEQUENCES["\x1b[27;2;13~"]
+    seen = {}
+
+    def fake_prompt(message, **kwargs):
+        from prompt_toolkit.input.vt100_parser import Vt100Parser
+
+        for sequence in ("\x1b[13;2u", "\x1b[27;2;13~", "\x1b\r", "\x1b\n"):
+            keys = []
+            parser = Vt100Parser(keys.append)
+            parser.feed(sequence)
+            parser.flush()
+            seen[sequence] = [key.key for key in keys]
+        return "ok"
+
+    monkeypatch.setattr(prompt_toolkit, "prompt", fake_prompt)
+
+    assert read_line("> ", multiline=True) == "ok"
+    expected = [Keys.Escape, Keys.ControlM]
+    for sequence in ("\x1b[13;2u", "\x1b[27;2;13~", "\x1b\r", "\x1b\n"):
+        assert seen[sequence] == expected
+    assert ANSI_SEQUENCES.get("\x1b[13;2u") == original
+    assert ANSI_SEQUENCES["\x1b[27;2;13~"] == original_modify
+
+
+def test_multiline_not_used_when_escape_cancels(monkeypatch):
+    import prompt_toolkit
+
+    monkeypatch.setattr("sys.stdin", FakeTTY())
+    monkeypatch.setattr("sys.stdout", FakeTTY())
+    captured = {}
+
+    def fake_prompt(message, **kwargs):
+        captured.update(kwargs)
+        return "y"
+
+    monkeypatch.setattr(prompt_toolkit, "prompt", fake_prompt)
+
+    assert read_line("> ", escape_cancels=True) == "y"
+    assert "multiline" not in captured

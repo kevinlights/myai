@@ -127,3 +127,139 @@ def test_missing_or_invalid_reasoning_is_empty(extra):
     fake = FakeOpenAI(make_completion(content="hi", **extra))
     client = OpenAIChatClient(ModelConfig("x", "m"), client=fake)
     assert client.chat([], []).reasoning == ""
+
+
+def make_chunk(delta=None, usage=None):
+    choices = [SimpleNamespace(delta=delta)] if delta is not None else []
+    return SimpleNamespace(choices=choices, usage=usage)
+
+
+def test_stream_chat_accumulates_content_reasoning_tools_and_usage():
+    chunks = [
+        make_chunk(
+            SimpleNamespace(
+                content=None,
+                reasoning_content="先分析",
+                tool_calls=None,
+            )
+        ),
+        make_chunk(
+            SimpleNamespace(
+                content="答案",
+                reasoning_content="\n再回答",
+                tool_calls=[
+                    SimpleNamespace(
+                        index=0,
+                        id="call_1",
+                        function=SimpleNamespace(name="bash", arguments='{"comm'),
+                    )
+                ],
+            )
+        ),
+        make_chunk(
+            SimpleNamespace(
+                content=None,
+                reasoning_content=None,
+                tool_calls=[
+                    SimpleNamespace(
+                        index=0,
+                        id=None,
+                        function=SimpleNamespace(name=None, arguments='and": "ls"}'),
+                    ),
+                    SimpleNamespace(
+                        index=1,
+                        id="call_2",
+                        function=SimpleNamespace(name="bash", arguments=None),
+                    ),
+                ],
+            )
+        ),
+        make_chunk(
+            usage=SimpleNamespace(prompt_tokens=100, completion_tokens=20, total_tokens=120)
+        ),
+    ]
+    fake = FakeOpenAI(chunks)
+    client = OpenAIChatClient(ModelConfig("x", "m"), client=fake)
+    deltas = []
+    messages = [{"role": "user", "content": "hi"}]
+    tools = [{"type": "function", "function": {"name": "bash"}}]
+
+    reply = client.stream_chat(messages, tools, on_reasoning=deltas.append)
+
+    assert fake.completions.requests == [
+        {
+            "model": "m",
+            "messages": messages,
+            "tools": tools,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+    ]
+    assert deltas == ["先分析", "\n再回答"]
+    assert reply.content == "答案"
+    assert reply.reasoning == "先分析\n再回答"
+    assert reply.usage == TokenUsage(prompt_tokens=100, completion_tokens=20, total_tokens=120)
+    assert reply.tool_calls == (
+        ToolCall("call_1", "bash", '{"command": "ls"}'),
+        ToolCall("call_2", "bash", "{}"),
+    )
+
+
+def test_stream_chat_omits_empty_tools_and_works_without_callback():
+    chunks = [
+        make_chunk(SimpleNamespace(content="你好", reasoning="思考", tool_calls=None)),
+    ]
+    fake = FakeOpenAI(chunks)
+    client = OpenAIChatClient(ModelConfig("x", "m"), client=fake)
+
+    reply = client.stream_chat([], [])
+
+    assert fake.completions.requests[0]["stream"] is True
+    assert "tools" not in fake.completions.requests[0]
+    assert reply.content == "你好"
+    assert reply.reasoning == "思考"
+    assert reply.tool_calls == ()
+    assert reply.usage is None
+
+
+def test_stream_chat_retries_without_stream_options_when_rejected():
+    stream = [
+        make_chunk(SimpleNamespace(content="ok", reasoning_content="r", tool_calls=None)),
+    ]
+
+    class FlakyCompletions:
+        def __init__(self):
+            self.requests = []
+
+        def create(self, **kwargs):
+            self.requests.append(kwargs)
+            if "stream_options" in kwargs:
+                exc = RuntimeError("invalid parameter: stream_options")
+                exc.status_code = 400
+                raise exc
+            return stream
+
+    completions = FlakyCompletions()
+    fake = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+    client = OpenAIChatClient(ModelConfig("x", "m"), client=fake)
+
+    reply = client.stream_chat([], [])
+
+    assert reply.content == "ok"
+    assert len(completions.requests) == 2
+    assert "stream_options" in completions.requests[0]
+    assert "stream_options" not in completions.requests[1]
+    assert completions.requests[1]["stream"] is True
+
+
+def test_stream_chat_reraises_unrelated_errors():
+    class ErrorCompletions:
+        def create(self, **kwargs):
+            exc = RuntimeError("server exploded")
+            exc.status_code = 500
+            raise exc
+
+    fake = SimpleNamespace(chat=SimpleNamespace(completions=ErrorCompletions()))
+    client = OpenAIChatClient(ModelConfig("x", "m"), client=fake)
+    with pytest.raises(RuntimeError, match="server exploded"):
+        client.stream_chat([], [])

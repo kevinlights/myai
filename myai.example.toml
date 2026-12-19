@@ -6,6 +6,9 @@
 # 每次工具执行后灰色显示的末尾输出行数（默认 3；0 只显示状态码）
 # tool_output_lines = 3
 
+# 思考过程中在状态条右侧用灰色显示的最后 N 个思考字符（默认 200；0 关闭）
+# thinking_preview_chars = 200
+
 default_model = "gpt"
 
 [models.gpt]

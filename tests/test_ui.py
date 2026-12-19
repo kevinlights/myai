@@ -276,3 +276,77 @@ def test_thinking_spinner_is_silent_without_animation():
     spinner.stop()
 
     assert stream.getvalue() == ""
+
+
+def test_thinking_spinner_shows_last_chars_gray_on_right(monkeypatch):
+    monkeypatch.setattr("myai.ui._terminal_width", lambda: 80)
+    stream = StringIO()
+    spinner = ThinkingSpinner(Style(enabled=True), stream, animate=True, preview_chars=5)
+
+    spinner.start(1)
+    spinner.update_reasoning("abc")
+    spinner.update_reasoning("defgh")
+    spinner._render(spinner.FRAMES[0])
+    spinner.stop()
+
+    lines = stream.getvalue().split("\r\x1b[2K")
+    preview_line = lines[-2]
+    assert preview_line.endswith("  \x1b[90mdefgh\x1b[0m")
+    assert "abc" not in preview_line.split("\x1b[90m")[-1]
+
+
+def test_thinking_spinner_preview_sanitizes_and_can_be_disabled(monkeypatch):
+    monkeypatch.setattr("myai.ui._terminal_width", lambda: 80)
+    stream = StringIO()
+    spinner = ThinkingSpinner(Style(enabled=True), stream, animate=True, preview_chars=20)
+    spinner.start(1)
+    spinner.update_reasoning("第一行\n第二行\x1b[31m")
+    spinner._render(spinner.FRAMES[0])
+    spinner.stop()
+    output = stream.getvalue()
+    assert "\x1b[90m第一行 第二行[31m\x1b[0m" in output
+
+    stream2 = StringIO()
+    disabled = ThinkingSpinner(Style(enabled=True), stream2, animate=True, preview_chars=0)
+    disabled.start(1)
+    disabled.update_reasoning("不应该显示")
+    disabled._render(disabled.FRAMES[0])
+    disabled.stop()
+    assert "不应该显示" not in stream2.getvalue()
+    assert "\x1b[90m" not in stream2.getvalue()
+
+
+def test_thinking_spinner_truncates_preview_to_available_width(monkeypatch):
+    monkeypatch.setattr("myai.ui._terminal_width", lambda: 30)
+    stream = StringIO()
+    spinner = ThinkingSpinner(
+        Style(enabled=False), stream, animate=True, preview_chars=8
+    )
+    spinner.start(1)
+    spinner.update_reasoning("一二三四五六七八")
+    spinner._render(spinner.FRAMES[0])
+    spinner.stop()
+    line = stream.getvalue().split("\r\x1b[2K")[-2]
+    # 状态条宽 17，左右各留 2/1 列后最多显示 10 列（5 个汉字），保留末尾 5 个字符。
+    assert line.endswith("四五六七八")
+
+
+def test_console_reporter_forwards_reasoning_and_validates_preview_chars():
+    with pytest.raises(ValueError, match="thinking_preview_chars"):
+        ConsoleReporter(Style(enabled=False), stream=StringIO(), thinking_preview_chars=-1)
+
+    class FakeSpinner:
+        def __init__(self):
+            self.deltas = []
+
+        def update_reasoning(self, delta):
+            self.deltas.append(delta)
+
+    reporter = ConsoleReporter(
+        Style(enabled=False), stream=StringIO(), thinking_preview_chars=10
+    )
+    fake_spinner = FakeSpinner()
+    reporter._spinner = fake_spinner
+    reporter.on_reasoning("先")
+    reporter.on_reasoning("分析")
+    assert fake_spinner.deltas == ["先", "分析"]

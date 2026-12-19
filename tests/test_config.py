@@ -208,6 +208,33 @@ def test_invalid_tool_output_lines_in_toml(tmp_path, value):
         load_config(path, env={})
 
 
+def test_thinking_preview_chars_default_and_toml(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert load_config(env={}).thinking_preview_chars == 20
+
+    path = write(
+        tmp_path / "myai.toml",
+        'thinking_preview_chars = 7\n\n[models.a]\nmodel = "m"\n',
+    )
+    assert load_config(path, env={}).thinking_preview_chars == 7
+
+    path = write(
+        tmp_path / "myai.toml",
+        'thinking_preview_chars = 0\n\n[models.a]\nmodel = "m"\n',
+    )
+    assert load_config(path, env={}).thinking_preview_chars == 0
+
+
+@pytest.mark.parametrize("value", ["-1", '"20"', "true", "1.5"])
+def test_invalid_thinking_preview_chars_in_toml(tmp_path, value):
+    path = write(
+        tmp_path / "myai.toml",
+        f'thinking_preview_chars = {value}\n\n[models.a]\nmodel = "m"\n',
+    )
+    with pytest.raises(ConfigError, match="thinking_preview_chars"):
+        load_config(path, env={})
+
+
 USER_CONFIG_TEXT = """
 tool_output_lines = 2
 default_model = "default"
@@ -313,6 +340,7 @@ def test_ensure_default_config_creates_template_without_overwrite(tmp_path, monk
     config = load_config(env={})
     assert config.resolve().model == "gpt-4o-mini"
     assert config.resolve().context_window == 128000
+    assert config.thinking_preview_chars == 20
 
     path.write_text(USER_CONFIG_TEXT, encoding="utf-8")
     assert ensure_default_config() == path

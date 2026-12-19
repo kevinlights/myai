@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Callable, Iterable, Protocol
 
 from openai import OpenAI
 
 from .config import ConfigError, ModelConfig
 from .usage import TokenUsage
+
+ReasoningCallback = Callable[[str], None]
 
 
 @dataclass(frozen=True)
@@ -88,6 +90,115 @@ class OpenAIChatClient:
             usage=_parse_usage(getattr(completion, "usage", None)),
             reasoning=_parse_reasoning(message),
         )
+
+    def stream_chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        *,
+        on_reasoning: ReasoningCallback | None = None,
+    ) -> ModelResponse:
+        """流式调用模型，边接收边通过 on_reasoning 回调思考增量。"""
+        kwargs: dict[str, Any] = {
+            "model": self._config.model,
+            "messages": messages,
+            "stream": True,
+        }
+        if tools:
+            kwargs["tools"] = tools
+        kwargs_with_usage = {
+            **kwargs,
+            "stream_options": {"include_usage": True},
+        }
+        try:
+            stream = self._client.chat.completions.create(**kwargs_with_usage)
+        except Exception as exc:
+            # 部分 OpenAI 兼容服务不支持 stream_options，去掉后重试一次。
+            if not _rejects_stream_options(exc):
+                raise
+            stream = self._client.chat.completions.create(**kwargs)
+        return _consume_stream(stream, on_reasoning)
+
+
+def _rejects_stream_options(exc: Exception) -> bool:
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        response = getattr(exc, "response", None)
+        status = getattr(response, "status_code", None)
+    return status in (400, 422) and "stream_options" in str(exc)
+
+
+def _consume_stream(
+    stream: Iterable[Any], on_reasoning: ReasoningCallback | None
+) -> ModelResponse:
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    tool_parts: dict[int, dict[str, str]] = {}
+    usage: TokenUsage | None = None
+
+    for chunk in stream:
+        chunk_usage = getattr(chunk, "usage", None)
+        if chunk_usage is not None:
+            usage = _parse_usage(chunk_usage)
+        choices = getattr(chunk, "choices", None) or []
+        if not choices:
+            continue
+        delta = getattr(choices[0], "delta", None)
+        if delta is None:
+            continue
+        reasoning_delta = _delta_reasoning(delta)
+        if reasoning_delta:
+            reasoning_parts.append(reasoning_delta)
+            if on_reasoning is not None:
+                on_reasoning(reasoning_delta)
+        text = getattr(delta, "content", None)
+        if isinstance(text, str) and text:
+            content_parts.append(text)
+        for call in getattr(delta, "tool_calls", None) or []:
+            _merge_tool_call(tool_parts, call)
+
+    tool_calls = tuple(
+        ToolCall(
+            id=entry["id"],
+            name=entry["name"],
+            arguments=entry["arguments"] or "{}",
+        )
+        for _, entry in sorted(tool_parts.items())
+    )
+    return ModelResponse(
+        content="".join(content_parts),
+        tool_calls=tool_calls,
+        usage=usage,
+        reasoning="".join(reasoning_parts).strip(),
+    )
+
+
+def _merge_tool_call(tool_parts: dict[int, dict[str, str]], call: Any) -> None:
+    index = getattr(call, "index", None)
+    if not isinstance(index, int):
+        index = len(tool_parts)
+    entry = tool_parts.setdefault(index, {"id": "", "name": "", "arguments": ""})
+    call_id = getattr(call, "id", None)
+    if isinstance(call_id, str) and call_id:
+        entry["id"] = call_id
+    function = getattr(call, "function", None)
+    if function is None:
+        return
+    name = getattr(function, "name", None)
+    if isinstance(name, str) and name:
+        entry["name"] = name
+    arguments = getattr(function, "arguments", None)
+    if isinstance(arguments, str):
+        entry["arguments"] += arguments
+
+
+def _delta_reasoning(delta: Any) -> str:
+    """读取流式增量中的思考内容，保留原始空白字符。"""
+    for field in ("reasoning_content", "reasoning"):
+        value = getattr(delta, field, None)
+        if isinstance(value, str) and value:
+            return value
+    return ""
 
 
 def _parse_reasoning(message: Any) -> str:

@@ -44,8 +44,9 @@ class ToolCallInfo:
 class ModelCallReporter(Protocol):
     """界面观察者：模型调用开始/结束时收到通知（可选注入 Agent）。
 
-    实现方还可以额外提供 ``on_tool_end(info: ToolCallInfo)`` 方法，
-    在每次工具执行完成后收到通知，用于展示工具输出摘要。
+    实现方还可以额外提供 ``on_reasoning(delta: str)`` 方法，在模型流式返回
+    思考增量时收到通知，用于展示实时思考过程；以及 ``on_tool_end(info: ToolCallInfo)``
+    方法，在每次工具执行完成后收到通知，用于展示工具输出摘要。
     """
 
     def on_model_start(self, turn: int) -> None:
@@ -225,9 +226,20 @@ class Agent:
         result: dict[str, Any] = {}
         done = threading.Event()
 
+        def emit_reasoning(delta: str) -> None:
+            # 已取消的调用可能仍在后台收尾，忽略其迟到的思考增量。
+            if not token.cancelled:
+                self._notify_reasoning(delta)
+
         def worker() -> None:
             try:
-                result["response"] = self._client.chat(snapshot, schemas)
+                stream_chat = getattr(self._client, "stream_chat", None)
+                if stream_chat is not None:
+                    result["response"] = stream_chat(
+                        snapshot, schemas, on_reasoning=emit_reasoning
+                    )
+                else:
+                    result["response"] = self._client.chat(snapshot, schemas)
             except BaseException as exc:  # 保留异常类型并在主线程重新抛出
                 result["error"] = exc
             finally:
@@ -245,6 +257,13 @@ class Agent:
 
     def _append_tool_result(self, call_id: str, content: str) -> None:
         self._messages.append({"role": "tool", "tool_call_id": call_id, "content": content})
+
+    def _notify_reasoning(self, delta: str) -> None:
+        if self._reporter is None:
+            return
+        callback = getattr(self._reporter, "on_reasoning", None)
+        if callback is not None:
+            callback(delta)
 
     def _notify_tool_end(self, tool_name: str, content: str) -> None:
         if self._reporter is None:

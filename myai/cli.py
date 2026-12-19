@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import os
 import sys
 from dataclasses import replace
@@ -22,6 +23,8 @@ from .config import (
 )
 from .console import read_line
 from .llm import OpenAIChatClient
+
+_DEFAULT_READ_LINE = read_line
 from .prompt import build_system_prompt
 from .session import Session, SessionError, SessionStore
 from .tools.bash import BashTool
@@ -162,6 +165,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             style,
             stream=reporter_stream,
             tool_output_lines=tool_output_lines,
+            thinking_preview_chars=config.thinking_preview_chars,
         )
         agent = _build_agent(
             model=model,
@@ -365,7 +369,7 @@ def _run_repl(
     )
     while True:
         try:
-            text = read_line(format_user_prompt(style)).strip()
+            text = _read_user_input(format_user_prompt(style)).strip()
         except EOFError:
             print()
             return 0
@@ -411,6 +415,19 @@ def _run_repl(
             print(f"\n{_usage_line(agent, model, style)}")
         finally:
             _sync_session(session, agent)
+
+
+def _read_user_input(prompt: str) -> str:
+    """读取交互输入，启用 Shift+Enter 多行输入；兼容测试中替换的单参数 read_line。"""
+    if read_line is _DEFAULT_READ_LINE:
+        return read_line(prompt, multiline=True)
+    try:
+        parameters = inspect.signature(read_line).parameters.values()
+    except (TypeError, ValueError):
+        return read_line(prompt)
+    if any(parameter.name == "multiline" for parameter in parameters):
+        return read_line(prompt, multiline=True)
+    return read_line(prompt)
 
 
 def _error_text(exc: BaseException) -> str:

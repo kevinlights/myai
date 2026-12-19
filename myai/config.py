@@ -14,6 +14,7 @@ USER_CONFIG_FILE = "config.toml"
 DEFAULT_API_KEY_ENV = "OPENAI_API_KEY"
 DEFAULT_MODEL = "gpt-4o-mini"
 DEFAULT_TOOL_OUTPUT_LINES = 3
+DEFAULT_THINKING_PREVIEW_CHARS = 200
 
 DEFAULT_CONFIG_TOML = """\
 # myai 默认配置文件：首次启动时自动生成到 ~/.myai/config.toml，可自由修改。
@@ -21,6 +22,7 @@ DEFAULT_CONFIG_TOML = """\
 # 更完整的多模型配置示例见项目中的 myai.example.toml。
 
 tool_output_lines = 3
+thinking_preview_chars = 200             # 思考时在状态条右侧显示的最后 N 个思考字符（0 关闭）
 default_model = "default"
 
 [models.default]
@@ -49,6 +51,7 @@ class AppConfig:
     models: dict[str, ModelConfig]
     default_model: str
     tool_output_lines: int = DEFAULT_TOOL_OUTPUT_LINES
+    thinking_preview_chars: int = DEFAULT_THINKING_PREVIEW_CHARS
 
     def resolve(self, name: str | None = None) -> ModelConfig:
         """按名称取模型配置；name 为空时使用默认模型。"""
@@ -204,10 +207,21 @@ def _config_from_toml(data: dict[str, Any], env: Mapping[str, str]) -> AppConfig
     ):
         raise ConfigError("tool_output_lines 必须是非负整数。")
 
+    thinking_preview_chars = data.get(
+        "thinking_preview_chars", DEFAULT_THINKING_PREVIEW_CHARS
+    )
+    if (
+        isinstance(thinking_preview_chars, bool)
+        or not isinstance(thinking_preview_chars, int)
+        or thinking_preview_chars < 0
+    ):
+        raise ConfigError("thinking_preview_chars 必须是非负整数。")
+
     return AppConfig(
         models=models,
         default_model=default_model,
         tool_output_lines=tool_output_lines,
+        thinking_preview_chars=thinking_preview_chars,
     )
 
 
