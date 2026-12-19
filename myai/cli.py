@@ -17,21 +17,25 @@ from .config import (
     AppConfig,
     ConfigError,
     ModelConfig,
+    ensure_default_config,
     load_config,
 )
 from .console import read_line
 from .llm import OpenAIChatClient
 from .prompt import build_system_prompt
+from .session import Session, SessionError, SessionStore
 from .tools.bash import BashTool
 from .ui import (
     ICON_CANCEL,
     ICON_ERROR,
     ICON_RESET,
+    ICON_WARNING,
     ConsoleReporter,
     Style,
     color_enabled,
     format_answer,
     format_banner,
+    format_resume_hint,
     format_usage_line,
     format_user_prompt,
 )
@@ -94,6 +98,14 @@ def build_parser() -> argparse.ArgumentParser:
             f"（默认 {DEFAULT_TOOL_OUTPUT_LINES}；0 只显示状态码）"
         ),
     )
+    parser.add_argument(
+        "--resume", default=None, metavar="SESSION_ID",
+        help="恢复指定 session id 的会话（退出时会打印 myai --resume <session_id>）",
+    )
+    parser.add_argument(
+        "--session-dir", type=Path, default=None, metavar="DIR",
+        help="会话 JSONL 保存目录（默认 ~/.myai/sessions 或环境变量 MYAI_SESSION_DIR）",
+    )
     return parser
 
 
@@ -101,15 +113,43 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     style = Style(color_enabled(args.color, stream=sys.stdout))
 
-    cwd = (args.cwd.expanduser() if args.cwd else Path.cwd()).resolve()
+    one_shot = args.prompt is not None
+    reporter_stream = sys.stderr if one_shot else sys.stdout
+    resume_stream = reporter_stream
+
+    try:
+        ensure_default_config()
+    except ConfigError as exc:
+        print(
+            f"{ICON_WARNING} {style.warning('默认配置保存失败')}：{exc}",
+            file=sys.stderr,
+        )
+
+    controller = EscapeController()
+    resumed = False
+    try:
+        store = SessionStore(args.session_dir)
+        if args.resume is not None:
+            session: Session | None = store.load(args.resume)
+            if args.cwd is not None:
+                cwd = args.cwd.expanduser().resolve()
+            elif session.cwd is not None:
+                # 未显式指定 --cwd 时，恢复到会话创建时的工作目录。
+                cwd = session.cwd.expanduser().resolve()
+            else:
+                cwd = Path.cwd().resolve()
+            resumed = True
+        else:
+            session = None
+            cwd = (args.cwd.expanduser() if args.cwd else Path.cwd()).resolve()
+    except SessionError as exc:
+        print(f"{ICON_ERROR} {style.error('会话错误')}：{exc}", file=sys.stderr)
+        return 2
+
     if not cwd.is_dir():
         print(f"{ICON_ERROR} {style.error('错误')}：工作目录不存在：{cwd}", file=sys.stderr)
         return 2
 
-    one_shot = args.prompt is not None
-    reporter_stream = sys.stderr if one_shot else sys.stdout
-
-    controller = EscapeController()
     try:
         config = load_config(args.config, directory=cwd)
         model = _resolve_model(config, args)
@@ -131,13 +171,34 @@ def main(argv: Sequence[str] | None = None) -> int:
             reporter=reporter,
             controller=controller,
         )
+        if session is not None:
+            agent.load_history(session.messages)
+        else:
+            session = store.create(cwd=cwd, model=model.model)
+    except SessionError as exc:
+        print(f"{ICON_ERROR} {style.error('会话错误')}：{exc}", file=sys.stderr)
+        return 2
     except (ConfigError, ValueError) as exc:
         print(f"{ICON_ERROR} {style.error('配置错误')}：{exc}", file=sys.stderr)
         return 2
 
-    if args.prompt is not None:
-        return _run_once(agent, model, args.prompt, style, controller)
-    return _run_repl(agent, model, cwd, style, controller)
+    try:
+        if args.prompt is not None:
+            return _run_once(
+                agent, model, args.prompt, style, controller, session=session
+            )
+        return _run_repl(
+            agent,
+            model,
+            cwd,
+            style,
+            controller,
+            session=session,
+            resumed=resumed,
+        )
+    finally:
+        _sync_session(session, agent)
+        print(f"\n{format_resume_hint(session.session_id, style)}", file=resume_stream)
 
 
 def _positive_int(value: str) -> int:
@@ -237,35 +298,49 @@ def _usage_line(agent: Agent, model: ModelConfig, style: Style) -> str:
     return format_usage_line(agent.usage, model.context_window, style)
 
 
+def _sync_session(session: Session | None, agent: Agent) -> None:
+    """把 Agent 当前历史增量写入会话 JSONL；写入失败只提示不中断程序。"""
+    if session is None:
+        return
+    try:
+        session.sync(agent.history)
+    except SessionError as exc:
+        print(f"\n{ICON_ERROR} 会话保存失败：{exc}", file=sys.stderr)
+
+
 def _run_once(
     agent: Agent,
     model: ModelConfig,
     prompt: str,
     style: Style,
     controller: EscapeController | None = None,
+    session: Session | None = None,
 ) -> int:
     controller = controller if controller is not None else EscapeController()
     token = CancelToken()
     try:
-        with controller.watch(token):
-            answer = agent.run(prompt, cancel_token=token)
-    except TaskCancelled:
-        print(f"\n{ICON_CANCEL} {style.warning('已取消当前任务。')}", file=sys.stderr)
-        return 130
-    except KeyboardInterrupt:
-        print(f"\n{ICON_CANCEL} {style.warning('已中断。')}", file=sys.stderr)
-        return 130
-    except Exception as exc:
-        print(
-            f"{ICON_ERROR} {style.error('请求失败')}：{_error_text(exc)}",
-            file=sys.stderr,
-        )
-        return 1
-    if answer:
-        print(answer)
-    # 用量输出到 stderr，避免污染 stdout 中的回答
-    print(_usage_line(agent, model, style), file=sys.stderr)
-    return 0
+        try:
+            with controller.watch(token):
+                answer = agent.run(prompt, cancel_token=token)
+        except TaskCancelled:
+            print(f"\n{ICON_CANCEL} {style.warning('已取消当前任务。')}", file=sys.stderr)
+            return 130
+        except KeyboardInterrupt:
+            print(f"\n{ICON_CANCEL} {style.warning('已中断。')}", file=sys.stderr)
+            return 130
+        except Exception as exc:
+            print(
+                f"{ICON_ERROR} {style.error('请求失败')}：{_error_text(exc)}",
+                file=sys.stderr,
+            )
+            return 1
+        if answer:
+            print(answer)
+        # 用量输出到 stderr，避免污染 stdout 中的回答
+        print(_usage_line(agent, model, style), file=sys.stderr)
+        return 0
+    finally:
+        _sync_session(session, agent)
 
 
 def _run_repl(
@@ -274,9 +349,20 @@ def _run_repl(
     cwd: Path,
     style: Style,
     controller: EscapeController | None = None,
+    session: Session | None = None,
+    resumed: bool = False,
 ) -> int:
     controller = controller if controller is not None else EscapeController()
-    print(format_banner(model, cwd, style))
+    print(
+        format_banner(
+            model,
+            cwd,
+            style,
+            session_id=session.session_id if session is not None else None,
+            resumed=resumed,
+            message_count=len(session.messages) if session is not None else 0,
+        )
+    )
     while True:
         try:
             text = read_line(format_user_prompt(style)).strip()
@@ -292,6 +378,7 @@ def _run_repl(
             return 0
         if text == "/reset":
             agent.reset()
+            _sync_session(session, agent)
             print(f"{ICON_RESET} {style.info('已清空对话上下文。')}")
             continue
         if text == "/usage":
@@ -299,28 +386,31 @@ def _run_repl(
             continue
         token = CancelToken()
         try:
-            with controller.watch(token):
-                answer = agent.run(text, cancel_token=token)
-        except TaskCancelled:
-            print(
-                f"\n{ICON_CANCEL} {style.warning('已取消当前任务。')}",
-                file=sys.stderr,
-            )
-            continue
-        except KeyboardInterrupt:
-            print(
-                f"\n{ICON_CANCEL} {style.warning('已中断本次请求。')}",
-                file=sys.stderr,
-            )
-            continue
-        except Exception as exc:
-            print(
-                f"\n{ICON_ERROR} {style.error('请求失败')}：{_error_text(exc)}",
-                file=sys.stderr,
-            )
-            continue
-        print(format_answer(answer, style))
-        print(f"\n{_usage_line(agent, model, style)}")
+            try:
+                with controller.watch(token):
+                    answer = agent.run(text, cancel_token=token)
+            except TaskCancelled:
+                print(
+                    f"\n{ICON_CANCEL} {style.warning('已取消当前任务。')}",
+                    file=sys.stderr,
+                )
+                continue
+            except KeyboardInterrupt:
+                print(
+                    f"\n{ICON_CANCEL} {style.warning('已中断本次请求。')}",
+                    file=sys.stderr,
+                )
+                continue
+            except Exception as exc:
+                print(
+                    f"\n{ICON_ERROR} {style.error('请求失败')}：{_error_text(exc)}",
+                    file=sys.stderr,
+                )
+                continue
+            print(format_answer(answer, style))
+            print(f"\n{_usage_line(agent, model, style)}")
+        finally:
+            _sync_session(session, agent)
 
 
 def _error_text(exc: BaseException) -> str:

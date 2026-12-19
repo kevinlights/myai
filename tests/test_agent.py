@@ -348,6 +348,55 @@ def test_blank_system_prompt_is_omitted():
     assert model.calls[0][0] == [{"role": "user", "content": "hello"}]
 
 
+def test_load_history_restores_messages_with_current_system_prompt():
+    model = FakeModel(ModelResponse(content="继续回复"))
+    agent = Agent(model, [], FakeApprover(), system_prompt="SYS")
+    restored = [
+        {"role": "system", "content": "OLD SYSTEM"},
+        {"role": "user", "content": "之前的问题"},
+        {"role": "assistant", "content": "之前的回答"},
+    ]
+
+    agent.load_history(restored)
+
+    assert agent.history == [
+        {"role": "system", "content": "SYS"},
+        {"role": "user", "content": "之前的问题"},
+        {"role": "assistant", "content": "之前的回答"},
+    ]
+    # 深拷贝隔离：修改输入不会影响 Agent 历史
+    restored[1]["content"] = "被修改"
+    assert agent.history[1]["content"] == "之前的问题"
+
+    assert agent.run("接着问") == "继续回复"
+    assert model.calls[0][0] == [
+        {"role": "system", "content": "SYS"},
+        {"role": "user", "content": "之前的问题"},
+        {"role": "assistant", "content": "之前的回答"},
+        {"role": "user", "content": "接着问"},
+    ]
+
+
+def test_load_history_rejects_invalid_role():
+    agent = Agent(FakeModel(), [], FakeApprover())
+    with pytest.raises(ValueError, match="无效的历史消息角色"):
+        agent.load_history([{"role": "invalid", "content": "x"}])
+
+
+def test_load_history_resets_context_usage():
+    model = FakeModel(
+        ModelResponse(content="a", usage=TokenUsage(50, 5, 55)),
+        ModelResponse(content="b", usage=TokenUsage(60, 6, 66)),
+    )
+    agent = Agent(model, [], FakeApprover())
+    agent.run("one")
+    assert agent.usage.context_tokens == 55
+
+    agent.load_history([{"role": "user", "content": "old"}])
+    assert agent.usage.context_tokens is None
+    assert agent.usage.total_tokens == 55
+
+
 def test_tracks_context_usage_and_cumulative_totals(tmp_path):
     model = FakeModel(
         ModelResponse(

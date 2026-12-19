@@ -4,14 +4,31 @@ from __future__ import annotations
 
 import os
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping
 
 DEFAULT_CONFIG_FILE = "myai.toml"
+USER_CONFIG_DIR = ".myai"
+USER_CONFIG_FILE = "config.toml"
 DEFAULT_API_KEY_ENV = "OPENAI_API_KEY"
 DEFAULT_MODEL = "gpt-4o-mini"
 DEFAULT_TOOL_OUTPUT_LINES = 3
+
+DEFAULT_CONFIG_TOML = """\
+# myai 默认配置文件：首次启动时自动生成到 ~/.myai/config.toml，可自由修改。
+# 优先级：--config > 工作目录 myai.toml > 模型相关环境变量 > 本文件 > 内置默认值。
+# 更完整的多模型配置示例见项目中的 myai.example.toml。
+
+tool_output_lines = 3
+default_model = "default"
+
+[models.default]
+model = "gpt-4o-mini"
+api_key_env = "OPENAI_API_KEY"
+# base_url = "https://api.openai.com/v1"  # 使用其他 OpenAI 兼容服务时取消注释并修改
+context_window = 128000                 # 模型上下文窗口（token），用于显示上下文占比
+"""
 
 
 class ConfigError(ValueError):
@@ -43,6 +60,44 @@ class AppConfig:
             raise ConfigError(f"未找到模型配置 {key!r}，可用配置：{available}") from None
 
 
+def default_user_config_path() -> Path:
+    """用户级默认配置文件路径：~/.myai/config.toml。"""
+    return Path.home() / USER_CONFIG_DIR / USER_CONFIG_FILE
+
+
+def ensure_default_config(path: Path | None = None) -> Path:
+    """确保默认配置文件存在；仅在文件不存在时写入模板，不覆盖已有配置。"""
+    target = path if path is not None else default_user_config_path()
+    if target.is_file():
+        return target
+    if target.exists():
+        raise ConfigError(f"默认配置路径不是文件：{target}")
+
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ConfigError(f"无法创建配置目录 {target.parent}：{exc}") from exc
+
+    try:
+        # 以排他方式创建，避免并发启动时互相覆盖；配置可能包含密钥，权限设为 0600。
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return target
+    except OSError as exc:
+        raise ConfigError(f"无法写入默认配置文件 {target}：{exc}") from exc
+
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(DEFAULT_CONFIG_TOML)
+    except OSError as exc:
+        try:
+            target.unlink()
+        except OSError:
+            pass
+        raise ConfigError(f"无法写入默认配置文件 {target}：{exc}") from exc
+    return target
+
+
 def load_config(
     path: Path | None = None,
     *,
@@ -51,17 +106,27 @@ def load_config(
 ) -> AppConfig:
     """加载配置。
 
-    path 为 None 时尝试读取 directory（默认当前目录）下的 myai.toml；
-    若文件不存在则回退到环境变量：OPENAI_API_KEY / OPENAI_BASE_URL / OPENAI_MODEL /
-    OPENAI_CONTEXT_WINDOW。
+    path 为 None 时按顺序尝试：directory（默认当前目录）下的 myai.toml →
+    模型相关环境变量（OPENAI_MODEL / OPENAI_BASE_URL / OPENAI_CONTEXT_WINDOW）→
+    ~/.myai/config.toml → 环境变量 OPENAI_API_KEY / OPENAI_BASE_URL / OPENAI_MODEL /
+    OPENAI_CONTEXT_WINDOW 的默认回退。
     """
     env = os.environ if env is None else env
+    from_user_config = False
     if path is None:
         base = Path.cwd() if directory is None else directory
         candidate = base / DEFAULT_CONFIG_FILE
-        if not candidate.is_file():
+        if candidate.is_file():
+            path = candidate
+        elif _has_env_model_config(env):
             return _config_from_env(env)
-        path = candidate
+        else:
+            user_path = default_user_config_path()
+            if user_path.is_file():
+                path = user_path
+                from_user_config = True
+            else:
+                return _config_from_env(env)
     elif not path.is_file():
         raise ConfigError(f"配置文件不存在：{path}")
 
@@ -69,7 +134,22 @@ def load_config(
         data = tomllib.loads(path.read_text(encoding="utf-8"))
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"配置文件不是合法的 TOML：{path}（{exc}）") from exc
-    return _config_from_toml(data, env)
+    config = _config_from_toml(data, env)
+    if from_user_config:
+        raw_lines = env.get("MYAI_TOOL_OUTPUT_LINES", "")
+        if raw_lines.strip():
+            config = replace(
+                config, tool_output_lines=_parse_tool_output_lines(raw_lines)
+            )
+    return config
+
+
+def _has_env_model_config(env: Mapping[str, str]) -> bool:
+    """环境变量中是否显式设置了模型配置（此时沿用环境变量回退配置）。"""
+    return any(
+        (env.get(name) or "").strip()
+        for name in ("OPENAI_MODEL", "OPENAI_BASE_URL", "OPENAI_CONTEXT_WINDOW")
+    )
 
 
 def _config_from_env(env: Mapping[str, str]) -> AppConfig:

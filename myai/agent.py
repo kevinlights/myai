@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import copy
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Protocol, Sequence
+from typing import Any, Mapping, Protocol, Sequence
 
 from .approval import ApprovalRequest, Approver, DecisionKind
 from .cancel import CancelToken, TaskCancelled, cancellation_scope
@@ -98,6 +99,25 @@ class Agent:
         self._messages = []
         if self._system_prompt:
             self._messages.append({"role": "system", "content": self._system_prompt})
+        self.usage.clear_context()
+
+    def load_history(self, messages: Sequence[Mapping[str, Any]]) -> None:
+        """恢复已有对话历史。
+
+        system 消息使用当前系统提示词，不采用历史中保存的旧 system；其余消息深拷贝后恢复。
+        """
+        restored: list[dict[str, Any]] = []
+        for message in messages:
+            role = message.get("role")
+            if role == "system":
+                continue
+            if role not in {"user", "assistant", "tool"}:
+                raise ValueError(f"无法恢复无效的历史消息角色：{role!r}")
+            restored.append(copy.deepcopy(dict(message)))
+        self._messages = []
+        if self._system_prompt:
+            self._messages.append({"role": "system", "content": self._system_prompt})
+        self._messages.extend(restored)
         self.usage.clear_context()
 
     def run(self, user_input: str, *, cancel_token: CancelToken | None = None) -> str:

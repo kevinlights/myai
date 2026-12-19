@@ -1,5 +1,6 @@
 import copy
 import json
+import re
 
 import pytest
 
@@ -605,3 +606,273 @@ def test_one_shot_cancelled_task_returns_130_without_stdout(tmp_path, monkeypatc
     assert captured.out == ""
     assert "🚫 思考已取消" in captured.err
     assert "🚫 已取消当前任务。" in captured.err
+
+
+_SESSION_ID_RE = re.compile(r"myai --resume ([0-9a-f]{8})")
+
+
+def _extract_session_id(text):
+    match = _SESSION_ID_RE.search(text)
+    assert match, text
+    return match.group(1)
+
+
+def _read_jsonl(path):
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def test_repl_creates_session_jsonl_and_prints_resume_hint(
+    tmp_path, monkeypatch, capsys
+):
+    _clear_openai_env(monkeypatch)
+    project = tmp_path / "project"
+    project.mkdir()
+    session_dir = tmp_path / "sessions"
+    model = FakeModel(ModelResponse(content="第一轮回复"))
+    patch_runtime(monkeypatch, model, ApproveAll)
+    inputs = iter(["你好", "/exit"])
+    monkeypatch.setattr(cli, "read_line", lambda prompt="": next(inputs))
+
+    code = cli.main(
+        [
+            "--cwd", str(project),
+            "--session-dir", str(session_dir),
+            "--model", "m",
+            "--api-key", "k",
+            "--color", "never",
+        ]
+    )
+
+    captured = capsys.readouterr()
+    assert code == 0
+    sid = _extract_session_id(captured.out)
+    assert f"🔖 会话 {sid}" in captured.out
+    assert f"🔖 恢复会话：myai --resume {sid}" in captured.out
+    assert "已恢复会话" not in captured.out
+
+    path = session_dir / f"{sid}.jsonl"
+    assert path.is_file()
+    events = _read_jsonl(path)
+    assert events[0]["type"] == "meta"
+    assert events[0]["session_id"] == sid
+    assert events[0]["cwd"] == str(project.resolve())
+    assert events[0]["model"] == "m"
+    assert [e["message"] for e in events[1:]] == [
+        {"role": "user", "content": "你好"},
+        {"role": "assistant", "content": "第一轮回复"},
+    ]
+
+
+def test_session_dir_env_is_used_and_one_shot_keeps_stdout_clean(
+    tmp_path, monkeypatch, capsys
+):
+    _clear_openai_env(monkeypatch)
+    project = tmp_path / "project"
+    project.mkdir()
+    session_dir = tmp_path / "sessions"  # 由 conftest 注入 MYAI_SESSION_DIR
+    monkeypatch.setenv("MYAI_SESSION_DIR", str(session_dir))
+    patch_runtime(monkeypatch, FakeModel(ModelResponse(content="答案")), ApproveAll)
+
+    code = cli.main(
+        [
+            "--cwd", str(project),
+            "--model", "m",
+            "--api-key", "k",
+            "--prompt", "hi",
+            "--color", "never",
+        ]
+    )
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert captured.out == "答案\n"
+    sid = _extract_session_id(captured.err)
+    assert f"myai --resume {sid}" in captured.err
+    assert (session_dir / f"{sid}.jsonl").is_file()
+
+
+def test_resume_restores_history_and_cwd(tmp_path, monkeypatch, capsys):
+    _clear_openai_env(monkeypatch)
+    project = tmp_path / "project"
+    project.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    session_dir = tmp_path / "sessions"
+
+    patch_runtime(monkeypatch, FakeModel(ModelResponse(content="第一轮")), ApproveAll)
+    inputs = iter(["你好", "/exit"])
+    monkeypatch.setattr(cli, "read_line", lambda prompt="": next(inputs))
+    assert cli.main(
+        [
+            "--cwd", str(project),
+            "--session-dir", str(session_dir),
+            "--model", "m",
+            "--api-key", "k",
+            "--color", "never",
+        ]
+    ) == 0
+    sid = _extract_session_id(capsys.readouterr().out)
+
+    # 恢复时无需 --cwd，也不在会话原目录启动：应使用会话记录的 cwd 与历史。
+    monkeypatch.chdir(other)
+    model = FakeModel(
+        ModelResponse(
+            tool_calls=(
+                ToolCall("c1", "bash", json.dumps({"command": "pwd"})),
+            )
+        ),
+        ModelResponse(content="第二轮"),
+    )
+    patch_runtime(monkeypatch, model, ApproveAll)
+    inputs = iter(["继续", "/exit"])
+    monkeypatch.setattr(cli, "read_line", lambda prompt="": next(inputs))
+    code = cli.main(
+        [
+            "--resume", sid,
+            "--session-dir", str(session_dir),
+            "--model", "m",
+            "--api-key", "k",
+            "--color", "never",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    assert f"🔖 已恢复会话 {sid}（2 条历史消息）" in captured.out
+    assert f"📁 工作目录 {project.resolve()}" in captured.out
+    assert f"myai --resume {sid}" in captured.out
+    assert model.seen_messages[0][0]["role"] == "system"
+    assert model.seen_messages[0][1:] == [
+        {"role": "user", "content": "你好"},
+        {"role": "assistant", "content": "第一轮"},
+        {"role": "user", "content": "继续"},
+    ]
+    tool_result = model.seen_messages[1][-1]
+    assert tool_result["role"] == "tool"
+    assert str(project.resolve()) in tool_result["content"]
+
+    events = _read_jsonl(session_dir / f"{sid}.jsonl")
+    messages = [e["message"] for e in events if e["type"] == "message"]
+    assert [m["role"] for m in messages] == [
+        "user", "assistant", "user", "assistant", "tool", "assistant"
+    ]
+    assert messages[-1] == {"role": "assistant", "content": "第二轮"}
+
+
+def test_resume_keeps_one_shot_stdout_clean_and_restores_history(
+    tmp_path, monkeypatch, capsys
+):
+    _clear_openai_env(monkeypatch)
+    project = tmp_path / "project"
+    project.mkdir()
+    session_dir = tmp_path / "sessions"
+
+    patch_runtime(monkeypatch, FakeModel(ModelResponse(content="答案")), ApproveAll)
+    assert cli.main(
+        [
+            "--cwd", str(project),
+            "--session-dir", str(session_dir),
+            "--model", "m",
+            "--api-key", "k",
+            "--prompt", "旧问题",
+            "--color", "never",
+        ]
+    ) == 0
+    first = capsys.readouterr()
+    assert first.out == "答案\n"
+    sid = _extract_session_id(first.err)
+
+    model = FakeModel(ModelResponse(content="新答案"))
+    patch_runtime(monkeypatch, model, ApproveAll)
+    code = cli.main(
+        [
+            "--resume", sid,
+            "--session-dir", str(session_dir),
+            "--model", "m",
+            "--api-key", "k",
+            "--prompt", "新问题",
+            "--color", "never",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    assert captured.out == "新答案\n"
+    assert f"myai --resume {sid}" in captured.err
+    assert model.seen_messages[0][1:] == [
+        {"role": "user", "content": "旧问题"},
+        {"role": "assistant", "content": "答案"},
+        {"role": "user", "content": "新问题"},
+    ]
+
+
+def test_repl_reset_is_persisted_for_resume(tmp_path, monkeypatch, capsys):
+    _clear_openai_env(monkeypatch)
+    project = tmp_path / "project"
+    project.mkdir()
+    session_dir = tmp_path / "sessions"
+    patch_runtime(
+        monkeypatch,
+        FakeModel(ModelResponse(content="旧回答"), ModelResponse(content="新回答")),
+        ApproveAll,
+    )
+    inputs = iter(["旧问题", "/reset", "新问题", "/exit"])
+    monkeypatch.setattr(cli, "read_line", lambda prompt="": next(inputs))
+
+    assert cli.main(
+        [
+            "--cwd", str(project),
+            "--session-dir", str(session_dir),
+            "--model", "m",
+            "--api-key", "k",
+            "--color", "never",
+        ]
+    ) == 0
+    sid = _extract_session_id(capsys.readouterr().out)
+    events = _read_jsonl(session_dir / f"{sid}.jsonl")
+    assert any(e["type"] == "reset" for e in events)
+
+    model = FakeModel(ModelResponse(content="继续回答"))
+    patch_runtime(monkeypatch, model, ApproveAll)
+    inputs = iter(["继续", "/exit"])
+    monkeypatch.setattr(cli, "read_line", lambda prompt="": next(inputs))
+    assert cli.main(
+        [
+            "--resume", sid,
+            "--session-dir", str(session_dir),
+            "--model", "m",
+            "--api-key", "k",
+            "--color", "never",
+        ]
+    ) == 0
+    captured = capsys.readouterr()
+    assert f"已恢复会话 {sid}（2 条历史消息）" in captured.out
+    assert model.seen_messages[0][1:] == [
+        {"role": "user", "content": "新问题"},
+        {"role": "assistant", "content": "新回答"},
+        {"role": "user", "content": "继续"},
+    ]
+
+
+def test_resume_errors_for_invalid_missing_and_corrupt_session(
+    tmp_path, monkeypatch, capsys
+):
+    project = tmp_path / "project"
+    project.mkdir()
+    session_dir = tmp_path / "sessions"
+    session_dir.mkdir()
+    base = [
+        "--cwd", str(project),
+        "--session-dir", str(session_dir),
+        "--model", "m",
+        "--api-key", "k",
+        "--prompt", "hi",
+    ]
+
+    assert cli.main([*base, "--resume", "../escape"]) == 2
+    assert "会话错误" in capsys.readouterr().err
+
+    assert cli.main([*base, "--resume", "deadbeef"]) == 2
+    assert "未找到会话" in capsys.readouterr().err
+
+    (session_dir / "badjson.jsonl").write_text("{broken\n", encoding="utf-8")
+    assert cli.main([*base, "--resume", "badjson"]) == 2
+    assert "会话文件损坏" in capsys.readouterr().err

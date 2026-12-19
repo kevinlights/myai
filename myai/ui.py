@@ -34,6 +34,7 @@ ICON_TIP = "💡"
 ICON_ERROR = "❌"
 ICON_WARNING = "⚠️"
 ICON_RESET = "🔄"
+ICON_SESSION = "🔖"
 
 
 class Style:
@@ -106,7 +107,15 @@ def format_duration(seconds: float) -> str:
     return f"{int(minutes)}m {rest:.1f}s"
 
 
-def format_banner(model: ModelConfig, cwd: Path, style: Style) -> str:
+def format_banner(
+    model: ModelConfig,
+    cwd: Path,
+    style: Style,
+    *,
+    session_id: str | None = None,
+    resumed: bool = False,
+    message_count: int = 0,
+) -> str:
     window = f" · 上下文窗口 {model.context_window:,}" if model.context_window else ""
     lines = [
         (
@@ -115,10 +124,33 @@ def format_banner(model: ModelConfig, cwd: Path, style: Style) -> str:
             f"{style.muted(f'（配置 {model.name}{window}）')}"
         ),
         f"{ICON_FOLDER} 工作目录 {style.muted(str(cwd))}",
-        f"{ICON_TIP} {style.muted('输入 /exit 退出 · /reset 清空上下文 · /usage 查看用量')}",
-        style.muted("─" * 56),
     ]
+    if session_id is not None:
+        if resumed:
+            count = (
+                f"（{message_count} 条历史消息）" if message_count else "（暂无历史消息）"
+            )
+            lines.append(
+                f"{ICON_SESSION} {style.info('已恢复会话')} {style.bold(session_id)}"
+                f"{style.muted(count)}"
+            )
+        else:
+            lines.append(
+                f"{ICON_SESSION} {style.muted('会话')} {style.bold(session_id)}"
+            )
+    lines.extend(
+        [
+            f"{ICON_TIP} {style.muted('输入 /exit 退出 · /reset 清空上下文 · /usage 查看用量')}",
+            style.muted("─" * 56),
+        ]
+    )
     return "\n".join(lines)
+
+
+def format_resume_hint(session_id: str, style: Style) -> str:
+    """退出时提示恢复当前会话的命令。"""
+    command = f"myai --resume {session_id}"
+    return f"{ICON_SESSION} {style.muted('恢复会话：')}{style.info(command)}"
 
 
 def format_user_prompt(style: Style) -> str:

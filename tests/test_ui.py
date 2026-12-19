@@ -13,6 +13,7 @@ from myai.ui import (
     format_answer,
     format_banner,
     format_duration,
+    format_resume_hint,
     format_thinking_summary,
     format_tool_summary,
     format_usage_line,
@@ -95,6 +96,38 @@ def test_format_banner_without_window():
     text = format_banner(model, Path("/tmp/project"), style)
     assert "上下文窗口" not in text
     assert "配置 local" in text
+
+
+def test_format_banner_shows_new_and_resumed_session():
+    style = Style(enabled=False)
+    model = ModelConfig("local", "qwen")
+    fresh = format_banner(model, Path("/tmp/project"), style, session_id="abcd1234")
+    assert "🔖 会话 abcd1234" in fresh
+    assert "已恢复会话" not in fresh
+
+    resumed = format_banner(
+        model,
+        Path("/tmp/project"),
+        style,
+        session_id="abcd1234",
+        resumed=True,
+        message_count=2,
+    )
+    assert "🔖 已恢复会话 abcd1234（2 条历史消息）" in resumed
+
+    empty = format_banner(
+        model, Path("/tmp/project"), style, session_id="abcd1234", resumed=True
+    )
+    assert "🔖 已恢复会话 abcd1234（暂无历史消息）" in empty
+
+
+def test_format_resume_hint_contains_command():
+    style = Style(enabled=False)
+    text = format_resume_hint("abcd1234", style)
+    assert text == "🔖 恢复会话：myai --resume abcd1234"
+    colored = format_resume_hint("abcd1234", Style(enabled=True))
+    assert "\x1b[" in colored
+    assert "myai --resume abcd1234" in colored
 
 
 def test_format_prompt_and_answer():

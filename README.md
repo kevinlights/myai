@@ -1,6 +1,6 @@
 # myai
 
-一个最简化的 AI harness 框架：OpenAI 兼容模型 + 唯一工具 `bash` + 执行前人工确认 + 上下文用量显示 + 带颜色、图标和思考进度的终端界面 + 任意时刻 ESC 取消当前任务。
+一个最简化的 AI harness 框架：OpenAI 兼容模型 + 唯一工具 `bash` + 执行前人工确认 + 上下文用量显示 + 带颜色、图标和思考进度的终端界面 + 任意时刻 ESC 取消当前任务 + JSONL 会话保存与恢复。
 
 ## 特性
 
@@ -12,6 +12,7 @@
 - **带颜色的终端界面**：使用图标、颜色与分隔线区分你、AI、工具确认与用量信息；支持 `--color auto/always/never` 及 `NO_COLOR`。
 - **思考进度与结果摘要**：等待模型时显示旋转进度与已用时间；每次模型调用结束后展示耗时、思考长度（接口返回 `reasoning_content` / `reasoning` 时）、token 用量与工具调用数量。
 - **工具执行结果预览**：每次工具执行结束后，用灰色展示状态码和末尾 3 行输出（显示行数可配置，如 `--tool-output-lines 5`；`0` 只显示状态码）。
+- **会话保存与恢复**：每次运行自动生成 session id，并把对话历史增量保存到 `~/.myai/sessions/<session_id>.jsonl`；退出时打印 `myai --resume <session_id>`，可用 `--resume` 恢复之前的会话继续对话。
 - **任意时刻 ESC 取消**：等待模型响应、bash 执行或确认提示时按 ESC 都会立即停止当前任务；并行工具调用中队列里剩余的命令全部取消，对话历史保持合法，可直接继续下一轮。
 - **执行前必须确认**：模型发出的每条 bash 命令都要经过用户选择，模型无法绕过。
 - **中文输入友好**：交互式输入基于 `prompt_toolkit`，中文等宽字符可按字符完整退格删除，支持方向键编辑与粘贴；非 TTY（管道、重定向）自动回退到 `input()`。
@@ -29,6 +30,7 @@ myai/
 │   ├── approval.py     # 确认决策类型、Approver 协议、终端实现
 │   ├── cancel.py       # 取消令牌、任务作用域与终端 ESC 监听
 │   ├── prompt.py       # 系统提示词 + AGENTS.md
+│   ├── session.py      # JSONL 会话保存、session id 生成与恢复
 │   ├── usage.py        # token 用量统计与格式化
 │   ├── ui.py           # 颜色、图标、思考进度、统计摘要与终端展示
 │   ├── console.py      # 终端行输入（中文宽字符编辑 / 非 TTY 回退）
@@ -105,11 +107,13 @@ myai [选项]
   --max-turns N               单次请求内模型的最大轮数（默认 20）
   --color {auto,always,never}  终端颜色模式（默认 auto：TTY 自动启用，尊重 NO_COLOR / TERM=dumb）
   --tool-output-lines N       每次工具执行后灰色显示的末尾输出行数（默认 3；0 只显示状态码）
+  --resume SESSION_ID         恢复指定 session id 的会话
+  --session-dir DIR           会话 JSONL 保存目录（默认 ~/.myai/sessions 或环境变量 MYAI_SESSION_DIR）
 ```
 
 优先级：**命令行参数 > 选中的模型配置（`myai.toml` 的 `--profile`） > 无配置文件时的环境变量回退**。
 
-交互模式下支持 `/usage` 查看上下文用量、`/reset` 清空对话上下文、`/exit`（或 `/quit`、Ctrl-D）退出。
+交互模式下支持 `/usage` 查看上下文用量、`/reset` 清空对话上下文、`/exit`（或 `/quit`、Ctrl-D）退出；每次退出程序时都会打印当前会话的恢复命令 `myai --resume <session_id>`。
 
 任务执行中（等待模型响应、bash 运行或确认提示）按 **ESC** 可立即停止当前任务并回到输入提示；一次性模式（`-p`）下取消会返回退出码 `130`，且 stdout 不输出回答。
 
@@ -165,6 +169,7 @@ context_window = 32768
 ```text
 🤖 myai · 模型 deepseek-chat（配置 deepseek · 上下文窗口 64,000）
 📁 工作目录 /path/to/project
+🔖 会话 3f9a1c2b
 💡 输入 /exit 退出 · /reset 清空上下文 · /usage 查看用量
 ────────────────────────────────────────────────────────
 ```
@@ -226,6 +231,42 @@ context_window = 32768
 ```text
 📊 上下文用量：上下文 1,234 tokens · 累计 5,800 tokens（输入 5,000 / 输出 800）
 ```
+
+## 会话管理与恢复
+
+每次启动 `myai`（交互模式与一次性模式相同）都会生成一个 8 位十六进制 session id，并把对话历史保存为一个独立的 JSONL 文件：
+
+- 默认目录：`~/.myai/sessions/`，可用 `--session-dir DIR` 或环境变量 `MYAI_SESSION_DIR` 覆盖。
+- 文件路径：`<session_dir>/<session_id>.jsonl`，每行一个 JSON 事件：
+
+```jsonl
+{"type": "meta", "version": 1, "session_id": "3f9a1c2b", "created_at": "2026-12-19T10:00:00+00:00", "cwd": "/path/to/project", "model": "deepseek-chat"}
+{"type": "message", "message": {"role": "user", "content": "你好"}}
+{"type": "message", "message": {"role": "assistant", "content": "你好！有什么可以帮你？"}}
+```
+
+- 每轮对话结束、按 ESC 取消以及 `/reset` 时都会把新历史增量追加到文件；`/reset` 写入一条 `{"type": "reset"}` 事件，之后加载时忽略此前消息。
+- 交互模式启动横幅与会话结束后都会显示 session id；程序退出（包括 `/exit`、Ctrl-D、一次性模式执行结束）时打印恢复命令：
+
+```text
+🔖 恢复会话：myai --resume 3f9a1c2b
+```
+
+  交互模式下输出到 stdout；一次性模式（`-p`）下输出到 stderr，不污染 stdout 中的最终回答。
+
+- 恢复会话：
+
+```bash
+myai --resume 3f9a1c2b
+# 如需临时覆盖工作目录或模型配置：
+myai --resume 3f9a1c2b --cwd /other/project --profile deepseek
+```
+
+  - 恢复的历史不含 system 消息：启动时仍按当前工作目录重新生成系统提示词（内置提示词 + 当前 `AGENTS.md`）。
+  - 未显式指定 `--cwd` 时，恢复到会话创建时记录的工作目录，并从该目录读取 `myai.toml` 与 `AGENTS.md`；显式 `--cwd` 可覆盖。
+  - 恢复后可继续正常对话，新消息会继续追加到同一个 JSONL 文件。
+  - session id 不存在、格式非法或 JSONL 文件损坏时，返回退出码 `2` 并在 stderr 输出 `❌ 会话错误：…`，不会创建新会话。
+  - 会话只保存消息历史；token 累计用量从本次进程重新统计。
 
 ## AGENTS.md
 
