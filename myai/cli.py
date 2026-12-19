@@ -12,6 +12,7 @@ from typing import Any, Sequence
 from .agent import DEFAULT_MAX_TURNS, Agent
 from .approval import ConsoleApprover
 from .config import AppConfig, ConfigError, ModelConfig, load_config
+from .console import read_line
 from .llm import OpenAIChatClient
 from .prompt import build_system_prompt
 from .tools.bash import BashTool
@@ -162,7 +163,7 @@ def _run_repl(agent: Agent, model: ModelConfig, cwd: Path) -> int:
     print("输入 /exit 退出，/reset 清空对话上下文，/usage 查看上下文用量。")
     while True:
         try:
-            text = input("\n你 > ").strip()
+            text = read_line("\n你 > ").strip()
         except EOFError:
             print()
             return 0

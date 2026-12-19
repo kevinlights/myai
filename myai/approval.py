@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable, Mapping, Protocol
 
+from .console import read_line
+
 
 class DecisionKind(str, Enum):
     APPROVE = "approve"  # 确认执行
@@ -37,10 +39,10 @@ class ConsoleApprover:
 
     def __init__(
         self,
-        input_fn: Callable[[str], str] = input,
+        input_fn: Callable[[str], str] | None = None,
         output_fn: Callable[[str], None] = print,
     ) -> None:
-        self._input = input_fn
+        self._input = input_fn if input_fn is not None else read_line
         self._output = output_fn
 
     def request(self, request: ApprovalRequest) -> ApprovalDecision:

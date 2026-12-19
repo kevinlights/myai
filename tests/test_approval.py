@@ -53,6 +53,16 @@ def test_renders_tool_details():
     assert prompts == ["  请选择 > "]
 
 
+def test_default_input_uses_read_line(monkeypatch):
+    import myai.approval as approval
+
+    monkeypatch.setattr(approval, "read_line", lambda prompt: "y")
+    outputs = []
+    approver = ConsoleApprover(output_fn=outputs.append)
+    assert approver.request(REQUEST).kind is DecisionKind.APPROVE
+    assert any("需要确认" in line for line in outputs)
+
+
 def test_renders_multiline_command_and_generic_request():
     approver, outputs, _ = make_approver("n")
     approver.request(ApprovalRequest("bash", {"command": "echo a\necho b"}))

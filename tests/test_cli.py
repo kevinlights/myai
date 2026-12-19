@@ -126,7 +126,7 @@ def test_repl_runs_turns_reset_and_exit(tmp_path, monkeypatch, capsys):
     patch_runtime(monkeypatch, fake_model, ApproveAll)
     monkeypatch.chdir(tmp_path)
     inputs = iter(["你好", "/reset", "再见", "/exit"])
-    monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
+    monkeypatch.setattr(cli, "read_line", lambda prompt="": next(inputs))
 
     code = cli.main(["--cwd", str(tmp_path)])
 
@@ -146,7 +146,7 @@ def test_repl_exits_on_eof(tmp_path, monkeypatch):
     def eof(prompt=""):
         raise EOFError
 
-    monkeypatch.setattr("builtins.input", eof)
+    monkeypatch.setattr(cli, "read_line", eof)
     assert cli.main(["--cwd", str(tmp_path)]) == 0
 
 
@@ -301,7 +301,7 @@ def test_repl_shows_usage_after_turn_and_with_command(tmp_path, monkeypatch, cap
     )
     patch_runtime(monkeypatch, fake_model, ApproveAll)
     inputs = iter(["你好", "/usage", "再来", "/usage", "/exit"])
-    monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
+    monkeypatch.setattr(cli, "read_line", lambda prompt="": next(inputs))
 
     code = cli.main(["--cwd", str(project), "--context-window", "10000"])
 

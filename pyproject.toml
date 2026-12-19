@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "A minimal AI harness with an OpenAI-compatible backend and a single bash tool."
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["openai>=1.0"]
+dependencies = ["openai>=1.0", "prompt-toolkit>=3.0"]
 
 [project.scripts]
 myai = "myai.cli:main"
