@@ -47,6 +47,13 @@ myai/
 pip install -e .
 ```
 
+也可以直接使用项目根目录的快速安装脚本（以可编辑模式安装到当前 `python3` 环境，并验证 `myai` 可从任意目录运行）：
+
+```bash
+./setup.sh
+# 如需指定 Python 解释器：PYTHON=/path/to/python3 ./setup.sh
+```
+
 ### 方式 A：纯命令行参数（无需任何配置文件）
 
 ```bash
