@@ -79,6 +79,21 @@ def test_custom_base_url_does_not_require_api_key():
     assert client is not None
 
 
+def test_client_timeout_is_one_hour_for_chat_and_stream(monkeypatch):
+    captured = {}
+
+    class FakeOpenAI:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr("myai.llm.OpenAI", FakeOpenAI)
+    OpenAIChatClient(
+        ModelConfig("local", "m", base_url="http://localhost:1/v1", api_key="k")
+    )
+    # chat 与 stream_chat 共用同一个客户端，因此超时同时作用于普通请求与流式思考请求。
+    assert captured["timeout"] == 3600.0
+
+
 def test_parses_usage():
     usage = SimpleNamespace(prompt_tokens=120, completion_tokens=30, total_tokens=150)
     fake = FakeOpenAI(make_completion(content="hi", usage=usage))

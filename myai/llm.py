@@ -58,7 +58,7 @@ class OpenAIChatClient:
         return OpenAI(
             api_key=config.api_key or "not-needed",
             base_url=config.base_url,
-            timeout=120.0,
+            timeout=3600.0,
             max_retries=2,
         )
 
