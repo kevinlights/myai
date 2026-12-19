@@ -11,6 +11,7 @@ from typing import Any, Mapping
 DEFAULT_CONFIG_FILE = "myai.toml"
 DEFAULT_API_KEY_ENV = "OPENAI_API_KEY"
 DEFAULT_MODEL = "gpt-4o-mini"
+DEFAULT_TOOL_OUTPUT_LINES = 3
 
 
 class ConfigError(ValueError):
@@ -30,6 +31,7 @@ class ModelConfig:
 class AppConfig:
     models: dict[str, ModelConfig]
     default_model: str
+    tool_output_lines: int = DEFAULT_TOOL_OUTPUT_LINES
 
     def resolve(self, name: str | None = None) -> ModelConfig:
         """按名称取模型配置；name 为空时使用默认模型。"""
@@ -78,7 +80,11 @@ def _config_from_env(env: Mapping[str, str]) -> AppConfig:
         api_key=(env.get("OPENAI_API_KEY") or "").strip(),
         context_window=_parse_context_window(env.get("OPENAI_CONTEXT_WINDOW", "")),
     )
-    return AppConfig(models={"default": profile}, default_model="default")
+    return AppConfig(
+        models={"default": profile},
+        default_model="default",
+        tool_output_lines=_parse_tool_output_lines(env.get("MYAI_TOOL_OUTPUT_LINES", "")),
+    )
 
 
 def _config_from_toml(data: dict[str, Any], env: Mapping[str, str]) -> AppConfig:
@@ -94,7 +100,19 @@ def _config_from_toml(data: dict[str, Any], env: Mapping[str, str]) -> AppConfig
     elif not isinstance(default_model, str) or default_model not in models:
         raise ConfigError(f"default_model {default_model!r} 未在 [models] 中定义。")
 
-    return AppConfig(models=models, default_model=default_model)
+    tool_output_lines = data.get("tool_output_lines", DEFAULT_TOOL_OUTPUT_LINES)
+    if (
+        isinstance(tool_output_lines, bool)
+        or not isinstance(tool_output_lines, int)
+        or tool_output_lines < 0
+    ):
+        raise ConfigError("tool_output_lines 必须是非负整数。")
+
+    return AppConfig(
+        models=models,
+        default_model=default_model,
+        tool_output_lines=tool_output_lines,
+    )
 
 
 def _parse_model(name: str, spec: Any, env: Mapping[str, str]) -> ModelConfig:
@@ -139,6 +157,19 @@ def _parse_context_window(raw: str) -> int | None:
     if window <= 0:
         raise ConfigError(f"OPENAI_CONTEXT_WINDOW 必须是正整数，当前为 {raw!r}。")
     return window
+
+
+def _parse_tool_output_lines(raw: str) -> int:
+    value = raw.strip()
+    if not value:
+        return DEFAULT_TOOL_OUTPUT_LINES
+    try:
+        lines = int(value)
+    except ValueError:
+        lines = -1
+    if lines < 0:
+        raise ConfigError(f"MYAI_TOOL_OUTPUT_LINES 必须是非负整数，当前为 {raw!r}。")
+    return lines
 
 
 def _string_field(spec: dict[str, Any], key: str, where: str) -> str:

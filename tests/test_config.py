@@ -171,3 +171,33 @@ def test_invalid_context_window_in_toml(tmp_path, value):
     )
     with pytest.raises(ConfigError, match="context_window"):
         load_config(path, env={})
+
+
+def test_tool_output_lines_default_env_and_toml(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert load_config(env={}).tool_output_lines == 3
+    assert load_config(env={"MYAI_TOOL_OUTPUT_LINES": "5"}).tool_output_lines == 5
+    assert load_config(env={"MYAI_TOOL_OUTPUT_LINES": "0"}).tool_output_lines == 0
+
+    path = write(
+        tmp_path / "myai.toml",
+        'tool_output_lines = 7\n\n[models.a]\nmodel = "m"\n',
+    )
+    assert load_config(path, env={}).tool_output_lines == 7
+
+
+@pytest.mark.parametrize("raw", ["-1", "abc", "1.5"])
+def test_invalid_tool_output_lines_in_env(tmp_path, monkeypatch, raw):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ConfigError, match="MYAI_TOOL_OUTPUT_LINES"):
+        load_config(env={"MYAI_TOOL_OUTPUT_LINES": raw})
+
+
+@pytest.mark.parametrize("value", ["-1", '"3"', "true", "1.5"])
+def test_invalid_tool_output_lines_in_toml(tmp_path, value):
+    path = write(
+        tmp_path / "myai.toml",
+        f'tool_output_lines = {value}\n\n[models.a]\nmodel = "m"\n',
+    )
+    with pytest.raises(ConfigError, match="tool_output_lines"):
+        load_config(path, env={})

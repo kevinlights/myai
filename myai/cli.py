@@ -12,7 +12,13 @@ from typing import Any, Sequence
 from .agent import DEFAULT_MAX_TURNS, Agent, ModelCallReporter
 from .approval import ApprovalDecision, ApprovalRequest, Approver, ConsoleApprover
 from .cancel import CancelToken, EscapeController, TaskCancelled, current_cancel_token
-from .config import AppConfig, ConfigError, ModelConfig, load_config
+from .config import (
+    DEFAULT_TOOL_OUTPUT_LINES,
+    AppConfig,
+    ConfigError,
+    ModelConfig,
+    load_config,
+)
 from .console import read_line
 from .llm import OpenAIChatClient
 from .prompt import build_system_prompt
@@ -81,6 +87,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--color", choices=("auto", "always", "never"), default="auto",
         help="终端颜色模式：auto 自动检测 TTY/NO_COLOR，always 强制启用，never 关闭（默认 auto）",
     )
+    parser.add_argument(
+        "--tool-output-lines", type=_non_negative_int, default=None, metavar="N",
+        help=(
+            "每次工具执行后用灰色显示末尾 N 行输出和状态码"
+            f"（默认 {DEFAULT_TOOL_OUTPUT_LINES}；0 只显示状态码）"
+        ),
+    )
     return parser
 
 
@@ -95,11 +108,21 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     one_shot = args.prompt is not None
     reporter_stream = sys.stderr if one_shot else sys.stdout
-    reporter = ConsoleReporter(style, stream=reporter_stream)
 
     controller = EscapeController()
     try:
-        model = _resolve_model(load_config(args.config, directory=cwd), args)
+        config = load_config(args.config, directory=cwd)
+        model = _resolve_model(config, args)
+        tool_output_lines = (
+            args.tool_output_lines
+            if args.tool_output_lines is not None
+            else config.tool_output_lines
+        )
+        reporter = ConsoleReporter(
+            style,
+            stream=reporter_stream,
+            tool_output_lines=tool_output_lines,
+        )
         agent = _build_agent(
             model=model,
             cwd=cwd,
@@ -124,6 +147,16 @@ def _positive_int(value: str) -> int:
         raise argparse.ArgumentTypeError(f"不是整数：{value!r}") from exc
     if number < 1:
         raise argparse.ArgumentTypeError("必须是正整数")
+    return number
+
+
+def _non_negative_int(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"不是整数：{value!r}") from exc
+    if number < 0:
+        raise argparse.ArgumentTypeError("必须是非负整数")
     return number
 
 

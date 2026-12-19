@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from myai.agent import ModelCallInfo
+from myai.agent import ModelCallInfo, ToolCallInfo
 from myai.config import ModelConfig
 from myai.ui import (
     ConsoleReporter,
@@ -14,6 +14,7 @@ from myai.ui import (
     format_banner,
     format_duration,
     format_thinking_summary,
+    format_tool_summary,
     format_usage_line,
     format_user_prompt,
 )
@@ -145,6 +146,68 @@ def test_format_thinking_summary_uses_colors_when_enabled():
     info = ModelCallInfo(duration=1.0, usage=TokenUsage(10, 2, 12))
     text = format_thinking_summary(info, Style(enabled=True))
     assert "\x1b[" in text
+
+
+def test_format_tool_summary_shows_last_three_lines_and_exit_code():
+    style = Style(enabled=False)
+    info = ToolCallInfo(
+        tool_name="bash",
+        content="exit_code: 2\n[stdout]\nline1\nline2\nline3\nline4\nline5\n",
+    )
+
+    text = format_tool_summary(info, style)
+
+    assert text == (
+        "  🔧 bash · exit_code: 2\n"
+        "    line3\n"
+        "    line4\n"
+        "    line5"
+    )
+
+
+def test_format_tool_summary_configurable_line_count():
+    style = Style(enabled=False)
+    info = ToolCallInfo("bash", "exit_code: 0\n[stdout]\na\nb\nc\nd\n")
+
+    assert format_tool_summary(info, style, max_lines=2) == (
+        "  🔧 bash · exit_code: 0\n    c\n    d"
+    )
+    assert format_tool_summary(info, style, max_lines=0) == "  🔧 bash · exit_code: 0"
+    assert format_tool_summary(info, style, max_lines=10) == (
+        "  🔧 bash · exit_code: 0\n    a\n    b\n    c\n    d"
+    )
+
+
+def test_format_tool_summary_ignores_section_headers_and_handles_missing_status():
+    style = Style(enabled=False)
+    mixed = ToolCallInfo(
+        "bash", "exit_code: 1\n[stdout]\nout1\nout2\n[stderr]\nerr1\nerr2\n"
+    )
+    assert format_tool_summary(mixed, style) == (
+        "  🔧 bash · exit_code: 1\n    out2\n    err1\n    err2"
+    )
+    assert format_tool_summary(ToolCallInfo("bash", "exit_code: 0"), style) == (
+        "  🔧 bash · exit_code: 0"
+    )
+    timeout = ToolCallInfo("bash", "Command timed out after 120s and was terminated.")
+    assert format_tool_summary(timeout, style) == (
+        "  🔧 bash\n    Command timed out after 120s and was terminated."
+    )
+
+
+def test_format_tool_summary_uses_gray():
+    info = ToolCallInfo("bash", "exit_code: 0\n[stdout]\nhello\n")
+    text = format_tool_summary(info, Style(enabled=True))
+    assert text == "\x1b[90m  🔧 bash · exit_code: 0\x1b[0m\n\x1b[90m    hello\x1b[0m"
+
+
+def test_console_reporter_prints_tool_summary_with_configured_lines():
+    stream = StringIO()
+    reporter = ConsoleReporter(Style(enabled=False), stream=stream, tool_output_lines=1)
+
+    reporter.on_tool_end(ToolCallInfo("bash", "exit_code: 0\n[stdout]\nfirst\nsecond\n"))
+
+    assert stream.getvalue() == "  🔧 bash · exit_code: 0\n    second\n"
 
 
 def test_console_reporter_prints_summary_to_stream():

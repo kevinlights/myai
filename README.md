@@ -11,6 +11,7 @@
 - **上下文用量显示**：每轮自动显示当前上下文占用、占上下文窗口比例（设置 `context_window` 时）以及累计输入/输出 token。
 - **带颜色的终端界面**：使用图标、颜色与分隔线区分你、AI、工具确认与用量信息；支持 `--color auto/always/never` 及 `NO_COLOR`。
 - **思考进度与结果摘要**：等待模型时显示旋转进度与已用时间；每次模型调用结束后展示耗时、思考长度（接口返回 `reasoning_content` / `reasoning` 时）、token 用量与工具调用数量。
+- **工具执行结果预览**：每次工具执行结束后，用灰色展示状态码和末尾 3 行输出（显示行数可配置，如 `--tool-output-lines 5`；`0` 只显示状态码）。
 - **任意时刻 ESC 取消**：等待模型响应、bash 执行或确认提示时按 ESC 都会立即停止当前任务；并行工具调用中队列里剩余的命令全部取消，对话历史保持合法，可直接继续下一轮。
 - **执行前必须确认**：模型发出的每条 bash 命令都要经过用户选择，模型无法绕过。
 - **中文输入友好**：交互式输入基于 `prompt_toolkit`，中文等宽字符可按字符完整退格删除，支持方向键编辑与粘贴；非 TTY（管道、重定向）自动回退到 `input()`。
@@ -85,7 +86,7 @@ myai -p "列出当前目录的文件"
 
 ### 方式 C：环境变量回退
 
-没有 `myai.toml` 时读取 `OPENAI_API_KEY`、`OPENAI_BASE_URL`、`OPENAI_MODEL`、`OPENAI_CONTEXT_WINDOW`；命令行参数仍可覆盖它们。
+没有 `myai.toml` 时读取 `OPENAI_API_KEY`、`OPENAI_BASE_URL`、`OPENAI_MODEL`、`OPENAI_CONTEXT_WINDOW`、`MYAI_TOOL_OUTPUT_LINES`；命令行参数仍可覆盖它们。
 
 ### 命令行参数
 
@@ -103,6 +104,7 @@ myai [选项]
   -p, --prompt TEXT           一次性执行的提示词；省略则进入交互模式
   --max-turns N               单次请求内模型的最大轮数（默认 20）
   --color {auto,always,never}  终端颜色模式（默认 auto：TTY 自动启用，尊重 NO_COLOR / TERM=dumb）
+  --tool-output-lines N       每次工具执行后灰色显示的末尾输出行数（默认 3；0 只显示状态码）
 ```
 
 优先级：**命令行参数 > 选中的模型配置（`myai.toml` 的 `--profile`） > 无配置文件时的环境变量回退**。
@@ -118,6 +120,8 @@ myai [选项]
 `myai.toml` 示例：
 
 ```toml
+tool_output_lines = 3                # 工具执行后灰色显示的末尾输出行数（默认 3，可省略）
+
 default_model = "deepseek"
 
 [models.gpt]
@@ -146,10 +150,11 @@ context_window = 32768
 | `api_key_env` | `--api-key-env` | 可选，保存 key 的环境变量名，默认 `OPENAI_API_KEY` |
 | `context_window` | `--context-window` | 可选，模型上下文窗口 token 数，用于计算上下文占用百分比 |
 | `default_model` | `--profile` | 可选，默认使用的 `[models.<名称>]` |
+| `tool_output_lines` | `--tool-output-lines` | 可选，顶层配置，工具执行后灰色显示的末尾输出行数，默认 `3`；`0` 表示只显示状态码 |
 
 - API key 取值顺序：`api_key` → 环境变量 `api_key_env`。若配置了 `base_url` 但仍没有 key，会使用占位符 `not-needed` 以适配本地服务；否则启动时报错。
 - `default_model` 选择顺序：显式配置 → 名为 `default` 的配置 → 文件中第一个模型。
-- 未找到 `myai.toml` 时回退环境变量：`OPENAI_API_KEY`、`OPENAI_BASE_URL`、`OPENAI_MODEL`（默认 `gpt-4o-mini`）、`OPENAI_CONTEXT_WINDOW`。
+- 未找到 `myai.toml` 时回退环境变量：`OPENAI_API_KEY`、`OPENAI_BASE_URL`、`OPENAI_MODEL`（默认 `gpt-4o-mini`）、`OPENAI_CONTEXT_WINDOW`、`MYAI_TOOL_OUTPUT_LINES`。
 - 默认查找的是**工作目录**（`--cwd`）下的 `myai.toml`；`--config` 可显式指定其他路径。
 - 配置文件不是必需的：不写 `myai.toml`，所有模型配置都可以直接通过命令行参数给出。
 
@@ -175,6 +180,20 @@ context_window = 32768
   - 调用失败时显示 `❌ 思考失败 · 用时 … · 错误信息`。
   - 按 ESC 取消模型调用时显示 `🚫 思考已取消 · 用时 …`。
   - 一次性模式（`-p`）下摘要与用量一样输出到 stderr，stdout 只保留最终回答。
+
+- **工具执行结果**：每次工具执行完成后，用灰色（ANSI `90`）展示状态码和末尾 N 行输出，默认 N=3：
+
+```text
+  🔧 bash · exit_code: 4
+    5
+    6
+    errline
+```
+
+  - 显示行数通过 `--tool-output-lines N`、`myai.toml` 顶层 `tool_output_lines = N` 或环境变量 `MYAI_TOOL_OUTPUT_LINES=N` 配置（默认 `3`；`0` 只显示状态码，负数会被拒绝）。
+  - 只显示命令实际输出（stdout / stderr 合并后）的末尾 N 行，不计 `[stdout]` / `[stderr]` 段标记；无输出时仅显示状态码，如 `  🔧 bash · exit_code: 0`。
+  - 确认被取消、用户反馈取消或队列中未执行的命令不会显示该摘要；一次性模式（`-p`）下该摘要输出到 stderr，不污染 stdout。
+  - 颜色由 `--color` 控制：`--color never` 或非 TTY 下为不带 ANSI 的纯文本。
 
 颜色与图标：
 
@@ -293,7 +312,7 @@ class ReadFileTool(Tool):
         return (self.cwd / arguments["path"]).read_text(encoding="utf-8")
 ```
 
-**替换模型客户端 / 确认方式 / 界面回调**：`Agent` 只依赖 `ChatModel.chat(...)` 和 `Approver.request(...)` 两个协议，并支持可选的 `reporter`（`on_model_start` / `on_model_end` 观察者，用于展示思考进度与摘要），可以注入任意实现（测试中的 `FakeModel` / `FakeApprover` 以及默认的 `ConsoleReporter` 就是例子）。
+**替换模型客户端 / 确认方式 / 界面回调**：`Agent` 只依赖 `ChatModel.chat(...)` 和 `Approver.request(...)` 两个协议，并支持可选的 `reporter`（`on_model_start` / `on_model_end` 观察者，用于展示思考进度与摘要；额外实现 `on_tool_end(info)` 可在每次工具执行完成后收到 `ToolCallInfo`，用于展示工具输出预览），可以注入任意实现（测试中的 `FakeModel` / `FakeApprover` 以及默认的 `ConsoleReporter` 就是例子）。
 
 ## 运行测试
 

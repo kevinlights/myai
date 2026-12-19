@@ -32,8 +32,20 @@ class ModelCallInfo:
     cancelled: bool = False
 
 
+@dataclass(frozen=True)
+class ToolCallInfo:
+    """一次工具执行结束后的结果，用于终端展示末尾输出与状态码。"""
+
+    tool_name: str
+    content: str
+
+
 class ModelCallReporter(Protocol):
-    """界面观察者：模型调用开始/结束时收到通知（可选注入 Agent）。"""
+    """界面观察者：模型调用开始/结束时收到通知（可选注入 Agent）。
+
+    实现方还可以额外提供 ``on_tool_end(info: ToolCallInfo)`` 方法，
+    在每次工具执行完成后收到通知，用于展示工具输出摘要。
+    """
 
     def on_model_start(self, turn: int) -> None:
         ...
@@ -48,6 +60,7 @@ class _ToolOutcome:
 
     content: str
     stop_queue: bool = False
+    executed: bool = False
 
 
 class Agent:
@@ -166,6 +179,8 @@ class Agent:
                         )
                     raise
                 self._append_tool_result(call.id, outcome.content)
+                if outcome.executed:
+                    self._notify_tool_end(call.name, outcome.content)
                 if outcome.stop_queue:
                     # 用户输入了反馈：不再询问/执行队列中剩余命令，补齐结果后直接让 AI 回复。
                     for skipped in calls[index + 1:]:
@@ -211,6 +226,13 @@ class Agent:
     def _append_tool_result(self, call_id: str, content: str) -> None:
         self._messages.append({"role": "tool", "tool_call_id": call_id, "content": content})
 
+    def _notify_tool_end(self, tool_name: str, content: str) -> None:
+        if self._reporter is None:
+            return
+        callback = getattr(self._reporter, "on_tool_end", None)
+        if callback is not None:
+            callback(ToolCallInfo(tool_name=tool_name, content=content))
+
     def _run_tool(self, call: ToolCall, token: CancelToken) -> _ToolOutcome:
         token.raise_if_cancelled()
         tool = self._tools.get(call.name)
@@ -240,13 +262,13 @@ class Agent:
 
         token.raise_if_cancelled()
         try:
-            return _ToolOutcome(tool.execute(arguments))
+            return _ToolOutcome(tool.execute(arguments), executed=True)
         except (TaskCancelled, KeyboardInterrupt):
             raise
         except ToolError as exc:
-            return _ToolOutcome(f"Error: {exc}")
+            return _ToolOutcome(f"Error: {exc}", executed=True)
         except Exception as exc:  # 单个工具出错不应中断整个会话
-            return _ToolOutcome(f"Error: {type(exc).__name__}: {exc}")
+            return _ToolOutcome(f"Error: {type(exc).__name__}: {exc}", executed=True)
 
 
 def _assistant_message(response: ModelResponse) -> dict[str, Any]:

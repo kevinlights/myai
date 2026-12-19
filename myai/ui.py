@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 import threading
 import time
 from typing import IO, TYPE_CHECKING, Literal
 
+from .config import DEFAULT_TOOL_OUTPUT_LINES
 from .usage import UsageStats, format_usage
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from .agent import ModelCallInfo
+    from .agent import ModelCallInfo, ToolCallInfo
     from .config import ModelConfig
 
 ColorMode = Literal["auto", "always", "never"]
@@ -132,6 +134,35 @@ def format_usage_line(stats: UsageStats, context_window: int | None, style: Styl
     return f"{ICON_USAGE} {style.info('上下文用量')}：{format_usage(stats, context_window)}"
 
 
+_EXIT_CODE_PATTERN = re.compile(r"^exit_code:\s*(-?\d+)\s*$")
+_TOOL_OUTPUT_HEADERS = frozenset({"[stdout]", "[stderr]"})
+
+
+def format_tool_summary(
+    info: ToolCallInfo,
+    style: Style,
+    *,
+    max_lines: int = DEFAULT_TOOL_OUTPUT_LINES,
+) -> str:
+    """把一次工具执行结果格式化为灰色摘要：状态码 + 末尾 N 行输出。"""
+    if max_lines < 0:
+        raise ValueError("max_lines 不能为负数")
+    header = f"{ICON_TOOL} {info.tool_name}"
+    lines = info.content.splitlines()
+    if lines and _EXIT_CODE_PATTERN.match(lines[0]):
+        header += f" · {lines[0].strip()}"
+        lines = lines[1:]
+    # [stdout] / [stderr] 是 bash 结果的段标记，不属于命令输出内容。
+    output = [line for line in lines if line not in _TOOL_OUTPUT_HEADERS]
+    if max_lines > 0:
+        output = output[-max_lines:]
+    else:
+        output = []
+    rendered = [style.muted(f"  {header}")]
+    rendered.extend(style.muted(f"    {line}") for line in output)
+    return "\n".join(rendered)
+
+
 def format_thinking_summary(info: ModelCallInfo, style: Style) -> str:
     """把一次模型调用的耗时、思考长度、token 用量等格式化为一行摘要。"""
     duration = style.bold(format_duration(info.duration))
@@ -210,11 +241,20 @@ class ThinkingSpinner:
 
 
 class ConsoleReporter:
-    """Agent 模型调用回调的终端实现：展示思考中进度与思考结束摘要。"""
+    """Agent 回调的终端实现：思考进度/摘要，以及工具执行后的输出摘要。"""
 
-    def __init__(self, style: Style, stream: IO[str] | None = None) -> None:
+    def __init__(
+        self,
+        style: Style,
+        stream: IO[str] | None = None,
+        *,
+        tool_output_lines: int = DEFAULT_TOOL_OUTPUT_LINES,
+    ) -> None:
+        if tool_output_lines < 0:
+            raise ValueError("tool_output_lines 不能为负数")
         self._style = style
         self._stream = stream if stream is not None else sys.stdout
+        self._tool_output_lines = tool_output_lines
         self._spinner = ThinkingSpinner(style, self._stream, animate=_is_tty(self._stream))
 
     def on_model_start(self, turn: int) -> None:
@@ -223,3 +263,9 @@ class ConsoleReporter:
     def on_model_end(self, turn: int, info: ModelCallInfo) -> None:
         self._spinner.stop()
         print(format_thinking_summary(info, self._style), file=self._stream)
+
+    def on_tool_end(self, info: ToolCallInfo) -> None:
+        print(
+            format_tool_summary(info, self._style, max_lines=self._tool_output_lines),
+            file=self._stream,
+        )

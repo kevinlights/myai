@@ -449,6 +449,115 @@ class CancelThenAnswerModel:
         return ModelResponse(content="恢复正常")
 
 
+def test_one_shot_shows_last_three_tool_output_lines_and_exit_code_in_gray(
+    tmp_path, monkeypatch, capsys
+):
+    _clear_openai_env(monkeypatch)
+    project = tmp_path / "project"
+    project.mkdir()
+    command = "printf 'line1\\nline2\\nline3\\nline4\\nline5\\n'; exit 3"
+    model = FakeModel(
+        ModelResponse(
+            tool_calls=(ToolCall("c1", "bash", json.dumps({"command": command})),)
+        ),
+        ModelResponse(content="完成"),
+    )
+    patch_runtime(monkeypatch, model, ApproveAll)
+
+    code = cli.main(
+        [
+            "--cwd", str(project),
+            "--model", "m",
+            "--api-key", "k",
+            "--prompt", "hi",
+            "--color", "always",
+        ]
+    )
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert captured.out == "完成\n"
+    assert "\x1b[90m  🔧 bash · exit_code: 3\x1b[0m" in captured.err
+    assert "\x1b[90m    line3\x1b[0m" in captured.err
+    assert "\x1b[90m    line4\x1b[0m" in captured.err
+    assert "\x1b[90m    line5\x1b[0m" in captured.err
+    assert "line1" not in captured.err
+    assert "line2" not in captured.err
+
+
+def _run_tool_preview(tmp_path, monkeypatch, capsys, extra_args=(), toml_text=None):
+    _clear_openai_env(monkeypatch)
+    project = tmp_path / "project"
+    project.mkdir(exist_ok=True)
+    if toml_text is not None:
+        (project / "myai.toml").write_text(toml_text, encoding="utf-8")
+    command = "printf 'line1\\nline2\\nline3\\nline4\\nline5\\n'"
+    model = FakeModel(
+        ModelResponse(
+            tool_calls=(ToolCall("c1", "bash", json.dumps({"command": command})),)
+        ),
+        ModelResponse(content="完成"),
+    )
+    patch_runtime(monkeypatch, model, ApproveAll)
+    args = [
+        "--cwd", str(project),
+        "--model", "m",
+        "--api-key", "k",
+        "--prompt", "hi",
+        "--color", "never",
+        *extra_args,
+    ]
+    code = cli.main(args)
+    captured = capsys.readouterr()
+    assert code == 0
+    assert captured.out == "完成\n"
+    assert "\x1b[" not in captured.err
+    return captured.err
+
+
+def test_tool_output_lines_cli_flag_controls_preview(tmp_path, monkeypatch, capsys):
+    err = _run_tool_preview(tmp_path, monkeypatch, capsys, ["--tool-output-lines", "2"])
+    assert "  🔧 bash · exit_code: 0" in err
+    assert "line4" in err and "line5" in err
+    assert "line2" not in err and "line3" not in err
+
+    err = _run_tool_preview(tmp_path, monkeypatch, capsys, ["--tool-output-lines", "0"])
+    assert "  🔧 bash · exit_code: 0" in err
+    assert "line5" not in err
+
+
+def test_tool_output_lines_toml_config_controls_preview(tmp_path, monkeypatch, capsys):
+    toml_text = (
+        'tool_output_lines = 4\n'
+        'default_model = "m"\n\n'
+        '[models.m]\nmodel = "m"\nbase_url = "http://localhost:1/v1"\n'
+        'api_key = "k"\n'
+    )
+    err = _run_tool_preview(
+        tmp_path, monkeypatch, capsys, toml_text=toml_text
+    )
+    assert "  🔧 bash · exit_code: 0" in err
+    assert "line2" in err and "line5" in err
+    assert "line1" not in err
+
+    # 命令行参数优先于 myai.toml
+    err = _run_tool_preview(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        extra_args=["--tool-output-lines", "1"],
+        toml_text=toml_text,
+    )
+    assert "line5" in err
+    assert "line1" not in err and "line2" not in err and "line3" not in err and "line4" not in err
+
+
+def test_tool_output_lines_negative_rejected_by_argparse():
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["--tool-output-lines=-1", "--prompt", "hi"])
+    assert excinfo.value.code == 2
+
+
 def test_repl_cancelled_task_shows_message_and_continues(tmp_path, monkeypatch, capsys):
     _clear_openai_env(monkeypatch)
     project = tmp_path / "project"

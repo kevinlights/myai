@@ -3,6 +3,9 @@
 # 如果工作目录没有 myai.toml，则回退读取环境变量：
 #   OPENAI_API_KEY / OPENAI_BASE_URL / OPENAI_MODEL / OPENAI_CONTEXT_WINDOW
 
+# 每次工具执行后灰色显示的末尾输出行数（默认 3；0 只显示状态码）
+# tool_output_lines = 3
+
 default_model = "gpt"
 
 [models.gpt]

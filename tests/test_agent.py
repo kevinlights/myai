@@ -5,7 +5,7 @@ import time
 
 import pytest
 
-from myai.agent import Agent, MaxTurnsExceeded
+from myai.agent import Agent, MaxTurnsExceeded, ToolCallInfo
 from myai.approval import ApprovalDecision, DecisionKind
 from myai.cancel import CancelToken, TaskCancelled
 from myai.llm import ModelResponse, ToolCall
@@ -407,12 +407,16 @@ def test_reset_clears_context_usage_but_keeps_cumulative():
 class RecordingReporter:
     def __init__(self):
         self.events = []
+        self.tool_events = []
 
     def on_model_start(self, turn):
         self.events.append(("start", turn))
 
     def on_model_end(self, turn, info):
         self.events.append(("end", turn, info))
+
+    def on_tool_end(self, info):
+        self.tool_events.append(info)
 
 
 class FailingModel:
@@ -463,6 +467,54 @@ def test_reporter_receives_model_call_lifecycle(tmp_path):
     assert second.reasoning == ""
     assert second.tool_call_count == 0
     assert second.error is None
+
+    assert len(reporter.tool_events) == 1
+    assert isinstance(reporter.tool_events[0], ToolCallInfo)
+    assert reporter.tool_events[0].tool_name == "bash"
+    assert "exit_code: 0" in reporter.tool_events[0].content
+
+
+def test_tool_reporter_not_notified_for_unexecuted_calls(tmp_path):
+    response = ModelResponse(
+        tool_calls=(
+            ToolCall("c1", "bash", json.dumps({"command": "touch first.txt"})),
+            ToolCall("c2", "bash", json.dumps({"command": "touch second.txt"})),
+            ToolCall("c3", "bash", json.dumps({"command": "touch third.txt"})),
+        )
+    )
+    reporter = RecordingReporter()
+    model = FakeModel(response, ModelResponse(content="done"))
+    approver = FakeApprover(
+        ApprovalDecision(DecisionKind.APPROVE),
+        ApprovalDecision(DecisionKind.FEEDBACK, "停下"),
+    )
+    agent = Agent(model, [BashTool(tmp_path)], approver, reporter=reporter)
+
+    assert agent.run("go") == "done"
+
+    assert len(reporter.tool_events) == 1
+    assert reporter.tool_events[0].tool_name == "bash"
+    assert "exit_code: 0" in reporter.tool_events[0].content
+    assert (tmp_path / "first.txt").exists()
+    assert not (tmp_path / "second.txt").exists()
+    assert not (tmp_path / "third.txt").exists()
+
+
+def test_tool_reporter_not_notified_for_unknown_or_invalid_tool(tmp_path):
+    reporter = RecordingReporter()
+    model = FakeModel(
+        ModelResponse(
+            tool_calls=(
+                ToolCall("c1", "missing", "{}"),
+                ToolCall("c2", "bash", "{}"),
+            )
+        ),
+        ModelResponse(content="ok"),
+    )
+    agent = Agent(model, [BashTool(tmp_path)], FakeApprover(), reporter=reporter)
+
+    assert agent.run("x") == "ok"
+    assert reporter.tool_events == []
 
 
 def test_reporter_is_notified_when_model_call_fails():
