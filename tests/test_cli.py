@@ -1,9 +1,12 @@
 import copy
 import json
 
+import pytest
+
 import myai.cli as cli
 from myai.approval import ApprovalDecision, DecisionKind
 from myai.llm import ModelResponse, ToolCall
+from myai.usage import TokenUsage
 
 
 class FakeModel:
@@ -67,10 +70,10 @@ def test_cwd_config_file_is_discovered(tmp_path, monkeypatch, capsys):
     assert "配置生效" in out
 
 
-def test_unknown_model_returns_error(tmp_path, monkeypatch, capsys):
+def test_unknown_profile_returns_error(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "myai.toml").write_text('[models.a]\nmodel = "m"\n', encoding="utf-8")
-    code = cli.main(["--model", "b"])
+    code = cli.main(["--profile", "b"])
     assert code == 2
     assert "未找到模型配置" in capsys.readouterr().err
 
@@ -145,3 +148,168 @@ def test_repl_exits_on_eof(tmp_path, monkeypatch):
 
     monkeypatch.setattr("builtins.input", eof)
     assert cli.main(["--cwd", str(tmp_path)]) == 0
+
+
+def test_cli_params_without_config_file(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    for name in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL", "OPENAI_CONTEXT_WINDOW"):
+        monkeypatch.delenv(name, raising=False)
+    seen = []
+
+    def factory(config):
+        seen.append(config)
+        return FakeModel(ModelResponse(content="ok"))
+
+    monkeypatch.setattr(cli, "OpenAIChatClient", factory)
+    monkeypatch.setattr(cli, "ConsoleApprover", ApproveAll)
+
+    code = cli.main(
+        [
+            "--cwd", str(project),
+            "--model", "my-model",
+            "--url", "http://localhost:8000/v1",
+            "--api-key", "sk-x",
+            "--context-window", "32768",
+            "--prompt", "hi",
+        ]
+    )
+
+    assert code == 0
+    config = seen[0]
+    assert config.name == "default"
+    assert config.model == "my-model"
+    assert config.base_url == "http://localhost:8000/v1"
+    assert config.api_key == "sk-x"
+    assert config.context_window == 32768
+
+
+def test_cli_overrides_profile_config_and_shows_usage(tmp_path, monkeypatch, capsys):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "myai.toml").write_text(
+        'default_model = "base"\n\n'
+        '[models.base]\nmodel = "base-model"\nbase_url = "http://base/v1"\n'
+        'api_key = "base-key"\ncontext_window = 1000\n\n'
+        '[models.other]\nmodel = "other-model"\nbase_url = "http://other/v1"\n'
+        'api_key_env = "OTHER_KEY"\ncontext_window = 2000\n',
+        encoding="utf-8",
+    )
+    seen = []
+    fake = FakeModel(ModelResponse(content="ok", usage=TokenUsage(100, 20, 120)))
+
+    def factory(config):
+        seen.append(config)
+        return fake
+
+    monkeypatch.setattr(cli, "OpenAIChatClient", factory)
+    monkeypatch.setattr(cli, "ConsoleApprover", ApproveAll)
+
+    code = cli.main(
+        [
+            "--cwd", str(project),
+            "--profile", "other",
+            "--model", "override-model",
+            "--base-url", "http://override/v1",
+            "--api-key", "override-key",
+            "--context-window", "8192",
+            "--prompt", "hi",
+        ]
+    )
+
+    captured = capsys.readouterr()
+    assert code == 0
+    config = seen[0]
+    assert config.name == "other"
+    assert config.model == "override-model"
+    assert config.base_url == "http://override/v1"
+    assert config.api_key == "override-key"
+    assert config.context_window == 8192
+    assert "ok" in captured.out
+    assert "上下文 120 / 8,192 tokens（1.5%）" in captured.err
+    assert "累计 120 tokens（输入 100 / 输出 20）" in captured.err
+
+
+def test_profile_and_api_key_env_override(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "myai.toml").write_text(
+        'default_model = "a"\n\n'
+        '[models.a]\nmodel = "m-a"\napi_key = "key-a"\nbase_url = "http://a/v1"\n\n'
+        '[models.b]\nmodel = "m-b"\napi_key_env = "KEY_B"\nbase_url = "http://b/v1"\n'
+        "context_window = 4096\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("KEY_B", "key-b")
+    monkeypatch.setenv("MY_KEY", "from-my-key")
+    seen = []
+
+    def factory(config):
+        seen.append(config)
+        return FakeModel(ModelResponse(content="ok"))
+
+    monkeypatch.setattr(cli, "OpenAIChatClient", factory)
+    monkeypatch.setattr(cli, "ConsoleApprover", ApproveAll)
+
+    assert cli.main(["--cwd", str(project), "--profile", "b", "--prompt", "hi"]) == 0
+    config = seen[-1]
+    assert config.name == "b"
+    assert config.model == "m-b"
+    assert config.api_key == "key-b"
+    assert config.base_url == "http://b/v1"
+    assert config.context_window == 4096
+
+    assert cli.main(
+        ["--cwd", str(project), "--profile", "b", "--api-key-env", "MY_KEY", "--prompt", "hi"]
+    ) == 0
+    assert seen[-1].api_key == "from-my-key"
+    assert seen[-1].model == "m-b"
+
+
+def test_api_key_env_missing_errors(tmp_path, monkeypatch, capsys):
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.delenv("MISSING_KEY", raising=False)
+
+    code = cli.main(["--cwd", str(project), "--api-key-env", "MISSING_KEY", "--prompt", "hi"])
+
+    assert code == 2
+    assert "MISSING_KEY" in capsys.readouterr().err
+
+
+def test_api_key_and_api_key_env_are_mutually_exclusive():
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["--api-key", "a", "--api-key-env", "B"])
+    assert excinfo.value.code == 2
+
+
+def test_empty_override_values_are_rejected(tmp_path, capsys):
+    project = tmp_path / "project"
+    project.mkdir()
+    assert cli.main(["--cwd", str(project), "--model", "  ", "--prompt", "hi"]) == 2
+    assert "--model 不能为空" in capsys.readouterr().err
+    assert cli.main(["--cwd", str(project), "--base-url", " ", "--prompt", "hi"]) == 2
+    assert "--base-url 不能为空" in capsys.readouterr().err
+
+
+def test_repl_shows_usage_after_turn_and_with_command(tmp_path, monkeypatch, capsys):
+    project = tmp_path / "project"
+    project.mkdir()
+    fake_model = FakeModel(
+        ModelResponse(content="第一轮", usage=TokenUsage(800, 200, 1000)),
+        ModelResponse(content="第二轮", usage=TokenUsage(1500, 300, 1800)),
+    )
+    patch_runtime(monkeypatch, fake_model, ApproveAll)
+    inputs = iter(["你好", "/usage", "再来", "/usage", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
+
+    code = cli.main(["--cwd", str(project), "--context-window", "10000"])
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "上下文窗口 10,000" in out
+    first = "上下文 1,000 / 10,000 tokens（10.0%） · 累计 1,000 tokens（输入 800 / 输出 200）"
+    second = "上下文 1,800 / 10,000 tokens（18.0%） · 累计 2,800 tokens（输入 2,300 / 输出 500）"
+    assert out.count(first) == 2  # 第一轮回答后 + /usage
+    assert out.count(second) == 2  # 第二轮回答后 + /usage
+    assert out.count("上下文用量：") == 4

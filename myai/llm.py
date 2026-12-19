@@ -8,6 +8,7 @@ from typing import Any, Protocol
 from openai import OpenAI
 
 from .config import ConfigError, ModelConfig
+from .usage import TokenUsage
 
 
 @dataclass(frozen=True)
@@ -23,6 +24,7 @@ class ToolCall:
 class ModelResponse:
     content: str = ""
     tool_calls: tuple[ToolCall, ...] = ()
+    usage: TokenUsage | None = None
 
 
 class ChatModel(Protocol):
@@ -79,4 +81,17 @@ class OpenAIChatClient:
             )
             for call in (message.tool_calls or [])
         )
-        return ModelResponse(content=message.content or "", tool_calls=tool_calls)
+        return ModelResponse(
+            content=message.content or "",
+            tool_calls=tool_calls,
+            usage=_parse_usage(getattr(completion, "usage", None)),
+        )
+
+
+def _parse_usage(raw: Any) -> TokenUsage | None:
+    if raw is None:
+        return None
+    prompt = int(getattr(raw, "prompt_tokens", None) or 0)
+    completion = int(getattr(raw, "completion_tokens", None) or 0)
+    total = int(getattr(raw, "total_tokens", None) or prompt + completion)
+    return TokenUsage(prompt_tokens=prompt, completion_tokens=completion, total_tokens=total)

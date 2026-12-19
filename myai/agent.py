@@ -7,6 +7,7 @@ from typing import Any, Sequence
 from .approval import ApprovalRequest, Approver, DecisionKind
 from .llm import ChatModel, ModelResponse, ToolCall
 from .tools.base import Tool, ToolError, parse_arguments
+from .usage import UsageStats
 
 DEFAULT_MAX_TURNS = 20
 
@@ -35,6 +36,7 @@ class Agent:
         self._system_prompt = system_prompt.strip()
         self._max_turns = max_turns
         self._messages: list[dict[str, Any]] = []
+        self.usage = UsageStats()
         self.reset()
 
     @property
@@ -43,10 +45,11 @@ class Agent:
         return list(self._messages)
 
     def reset(self) -> None:
-        """清空对话，仅保留系统提示词。"""
+        """清空对话上下文（保留系统提示词）；累计用量保留，当前上下文占用置为未知。"""
         self._messages = []
         if self._system_prompt:
             self._messages.append({"role": "system", "content": self._system_prompt})
+        self.usage.clear_context()
 
     def run(self, user_input: str) -> str:
         """处理一条用户输入，返回模型的最终文本回复。"""
@@ -55,6 +58,7 @@ class Agent:
 
         for _ in range(self._max_turns):
             response = self._client.chat(self._messages, schemas)
+            self.usage.record(response.usage)
             self._messages.append(_assistant_message(response))
             if not response.tool_calls:
                 return response.content

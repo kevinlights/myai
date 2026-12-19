@@ -23,6 +23,7 @@ class ModelConfig:
     model: str
     base_url: str | None = None
     api_key: str = ""
+    context_window: int | None = None
 
 
 @dataclass(frozen=True)
@@ -49,7 +50,8 @@ def load_config(
     """加载配置。
 
     path 为 None 时尝试读取 directory（默认当前目录）下的 myai.toml；
-    若文件不存在则回退到环境变量：OPENAI_API_KEY / OPENAI_BASE_URL / OPENAI_MODEL。
+    若文件不存在则回退到环境变量：OPENAI_API_KEY / OPENAI_BASE_URL / OPENAI_MODEL /
+    OPENAI_CONTEXT_WINDOW。
     """
     env = os.environ if env is None else env
     if path is None:
@@ -74,6 +76,7 @@ def _config_from_env(env: Mapping[str, str]) -> AppConfig:
         model=(env.get("OPENAI_MODEL") or DEFAULT_MODEL).strip(),
         base_url=(env.get("OPENAI_BASE_URL") or "").strip() or None,
         api_key=(env.get("OPENAI_API_KEY") or "").strip(),
+        context_window=_parse_context_window(env.get("OPENAI_CONTEXT_WINDOW", "")),
     )
     return AppConfig(models={"default": profile}, default_model="default")
 
@@ -108,7 +111,34 @@ def _parse_model(name: str, spec: Any, env: Mapping[str, str]) -> ModelConfig:
     api_key_env = _string_field(spec, "api_key_env", where) or DEFAULT_API_KEY_ENV
     resolved_key = api_key or env.get(api_key_env, "").strip()
 
-    return ModelConfig(name=name, model=model, base_url=base_url, api_key=resolved_key)
+    context_window = spec.get("context_window")
+    if context_window is not None and (
+        isinstance(context_window, bool)
+        or not isinstance(context_window, int)
+        or context_window <= 0
+    ):
+        raise ConfigError(f"{where} 的 context_window 必须是正整数。")
+
+    return ModelConfig(
+        name=name,
+        model=model,
+        base_url=base_url,
+        api_key=resolved_key,
+        context_window=context_window,
+    )
+
+
+def _parse_context_window(raw: str) -> int | None:
+    value = raw.strip()
+    if not value:
+        return None
+    try:
+        window = int(value)
+    except ValueError:
+        window = 0
+    if window <= 0:
+        raise ConfigError(f"OPENAI_CONTEXT_WINDOW 必须是正整数，当前为 {raw!r}。")
+    return window
 
 
 def _string_field(spec: dict[str, Any], key: str, where: str) -> str:

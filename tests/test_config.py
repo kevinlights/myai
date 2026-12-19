@@ -140,3 +140,34 @@ def test_resolve_unknown_model(tmp_path):
     config = load_config(path, env={})
     with pytest.raises(ConfigError, match="nope"):
         config.resolve("nope")
+
+
+def test_context_window_from_toml(tmp_path):
+    path = write(
+        tmp_path / "myai.toml",
+        '[models.a]\nmodel = "m"\ncontext_window = 128000\n',
+    )
+    assert load_config(path, env={}).resolve().context_window == 128000
+
+
+def test_context_window_from_env_fallback(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    model = load_config(env={"OPENAI_CONTEXT_WINDOW": "64000"}).resolve()
+    assert model.context_window == 64000
+
+
+@pytest.mark.parametrize("raw", ["abc", "0", "-1", "1.5"])
+def test_invalid_context_window_in_env(tmp_path, monkeypatch, raw):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ConfigError, match="OPENAI_CONTEXT_WINDOW"):
+        load_config(env={"OPENAI_CONTEXT_WINDOW": raw})
+
+
+@pytest.mark.parametrize("value", ["0", "-10", '"128000"', "true"])
+def test_invalid_context_window_in_toml(tmp_path, value):
+    path = write(
+        tmp_path / "myai.toml",
+        f'[models.a]\nmodel = "m"\ncontext_window = {value}\n',
+    )
+    with pytest.raises(ConfigError, match="context_window"):
+        load_config(path, env={})

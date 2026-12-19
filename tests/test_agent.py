@@ -8,6 +8,7 @@ from myai.approval import ApprovalDecision, DecisionKind
 from myai.llm import ModelResponse, ToolCall
 from myai.tools.base import Tool
 from myai.tools.bash import BashTool
+from myai.usage import TokenUsage
 
 
 class FakeModel:
@@ -258,3 +259,59 @@ def test_blank_system_prompt_is_omitted():
     agent = Agent(model, [], FakeApprover(), system_prompt="   ")
     agent.run("hello")
     assert model.calls[0][0] == [{"role": "user", "content": "hello"}]
+
+
+def test_tracks_context_usage_and_cumulative_totals(tmp_path):
+    model = FakeModel(
+        ModelResponse(
+            tool_calls=(ToolCall("c1", "bash", json.dumps({"command": "true"})),),
+            usage=TokenUsage(prompt_tokens=100, completion_tokens=10, total_tokens=110),
+        ),
+        ModelResponse(
+            content="done",
+            usage=TokenUsage(prompt_tokens=140, completion_tokens=20, total_tokens=160),
+        ),
+    )
+    agent = Agent(
+        model, [BashTool(tmp_path)], FakeApprover(ApprovalDecision(DecisionKind.APPROVE))
+    )
+
+    assert agent.usage.context_tokens is None
+    agent.run("go")
+
+    assert agent.usage.context_tokens == 160  # 最近一次调用：140 + 20
+    assert agent.usage.prompt_tokens == 240
+    assert agent.usage.completion_tokens == 30
+    assert agent.usage.total_tokens == 270
+
+
+def test_missing_usage_marks_context_unknown_but_keeps_totals():
+    model = FakeModel(
+        ModelResponse(content="a", usage=TokenUsage(50, 5, 55)),
+        ModelResponse(content="b"),
+    )
+    agent = Agent(model, [], FakeApprover())
+
+    agent.run("one")
+    assert agent.usage.context_tokens == 55
+
+    agent.run("two")
+    assert agent.usage.context_tokens is None
+    assert agent.usage.total_tokens == 55
+
+
+def test_reset_clears_context_usage_but_keeps_cumulative():
+    model = FakeModel(
+        ModelResponse(content="a", usage=TokenUsage(50, 5, 55)),
+        ModelResponse(content="b", usage=TokenUsage(60, 6, 66)),
+    )
+    agent = Agent(model, [], FakeApprover())
+
+    agent.run("one")
+    agent.reset()
+    assert agent.usage.context_tokens is None
+    assert agent.usage.total_tokens == 55
+
+    agent.run("two")
+    assert agent.usage.context_tokens == 66
+    assert agent.usage.total_tokens == 121

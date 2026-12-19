@@ -4,6 +4,7 @@ import pytest
 
 from myai.config import ConfigError, ModelConfig
 from myai.llm import OpenAIChatClient, ToolCall
+from myai.usage import TokenUsage
 
 
 class FakeCompletions:
@@ -22,9 +23,9 @@ class FakeOpenAI:
         self.chat = SimpleNamespace(completions=self.completions)
 
 
-def make_completion(content=None, tool_calls=None):
+def make_completion(content=None, tool_calls=None, usage=None):
     message = SimpleNamespace(content=content, tool_calls=tool_calls)
-    return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+    return SimpleNamespace(choices=[SimpleNamespace(message=message)], usage=usage)
 
 
 def test_parses_text_and_passes_request_options():
@@ -76,3 +77,26 @@ def test_missing_api_key_for_default_endpoint():
 def test_custom_base_url_does_not_require_api_key():
     client = OpenAIChatClient(ModelConfig("local", "m", base_url="http://localhost:11434/v1"))
     assert client is not None
+
+
+def test_parses_usage():
+    usage = SimpleNamespace(prompt_tokens=120, completion_tokens=30, total_tokens=150)
+    fake = FakeOpenAI(make_completion(content="hi", usage=usage))
+    client = OpenAIChatClient(ModelConfig("x", "m"), client=fake)
+
+    reply = client.chat([{"role": "user", "content": "hi"}], [])
+
+    assert reply.usage == TokenUsage(prompt_tokens=120, completion_tokens=30, total_tokens=150)
+
+
+def test_usage_is_none_when_absent():
+    fake = FakeOpenAI(make_completion(content="hi"))
+    client = OpenAIChatClient(ModelConfig("x", "m"), client=fake)
+    assert client.chat([], []).usage is None
+
+
+def test_usage_total_falls_back_to_sum():
+    usage = SimpleNamespace(prompt_tokens=10, completion_tokens=5, total_tokens=None)
+    fake = FakeOpenAI(make_completion(content="hi", usage=usage))
+    client = OpenAIChatClient(ModelConfig("x", "m"), client=fake)
+    assert client.chat([], []).usage == TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
