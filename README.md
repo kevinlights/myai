@@ -158,7 +158,9 @@ context_window = 32768
 
 - API key 取值顺序：`api_key` → 环境变量 `api_key_env`。若配置了 `base_url` 但仍没有 key，会使用占位符 `not-needed` 以适配本地服务；否则启动时报错。
 - `default_model` 选择顺序：显式配置 → 名为 `default` 的配置 → 文件中第一个模型。
-- 未找到 `myai.toml` 时回退环境变量：`OPENAI_API_KEY`、`OPENAI_BASE_URL`、`OPENAI_MODEL`（默认 `gpt-4o-mini`）、`OPENAI_CONTEXT_WINDOW`、`MYAI_TOOL_OUTPUT_LINES`。
+- 首次启动会自动在 `~/.myai/config.toml` 生成默认配置文件（已存在则不覆盖），可用 `--config PATH` 显式指定其他路径。
+- 未找到工作目录下的 `myai.toml` 时读取 `~/.myai/config.toml`；此时环境变量 `OPENAI_MODEL`、`OPENAI_BASE_URL`、`OPENAI_CONTEXT_WINDOW`、`MYAI_TOOL_OUTPUT_LINES` 会按字段覆盖文件中的默认模型及顶层配置。
+- 既没有 `myai.toml` 也没有 `~/.myai/config.toml` 时回退环境变量：`OPENAI_API_KEY`、`OPENAI_BASE_URL`、`OPENAI_MODEL`（默认 `gpt-4o-mini`）、`OPENAI_CONTEXT_WINDOW`、`MYAI_TOOL_OUTPUT_LINES`。
 - 默认查找的是**工作目录**（`--cwd`）下的 `myai.toml`；`--config` 可显式指定其他路径。
 - 配置文件不是必需的：不写 `myai.toml`，所有模型配置都可以直接通过命令行参数给出。
 

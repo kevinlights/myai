@@ -2,7 +2,12 @@ from pathlib import Path
 
 import pytest
 
-from myai.config import ConfigError, load_config
+from myai.config import (
+    DEFAULT_CONFIG_TOML,
+    ConfigError,
+    ensure_default_config,
+    load_config,
+)
 
 
 def write(path: Path, text: str) -> Path:
@@ -201,3 +206,122 @@ def test_invalid_tool_output_lines_in_toml(tmp_path, value):
     )
     with pytest.raises(ConfigError, match="tool_output_lines"):
         load_config(path, env={})
+
+
+USER_CONFIG_TEXT = """
+tool_output_lines = 2
+default_model = "default"
+
+[models.default]
+model = "file-model"
+base_url = "http://file/v1"
+api_key_env = "OPENAI_API_KEY"
+context_window = 1000
+
+[models.other]
+model = "other-model"
+"""
+
+
+def write_user_config(text: str = USER_CONFIG_TEXT) -> Path:
+    path = Path.home() / ".myai" / "config.toml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_reads_user_config_when_no_local_config(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    write_user_config()
+    config = load_config(env={"OPENAI_API_KEY": "sk-user"})
+    assert config.default_model == "default"
+    assert config.tool_output_lines == 2
+    model = config.resolve()
+    assert model.model == "file-model"
+    assert model.base_url == "http://file/v1"
+    assert model.api_key == "sk-user"
+    assert model.context_window == 1000
+    assert config.resolve("other").model == "other-model"
+
+
+def test_local_config_wins_over_user_config(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    write_user_config()
+    write(
+        tmp_path / "myai.toml",
+        'tool_output_lines = 4\n[models.local]\nmodel = "local-model"\n',
+    )
+    config = load_config(env={"OPENAI_MODEL": "env-model"})
+    assert config.resolve().model == "local-model"
+    assert config.tool_output_lines == 4
+
+
+def test_env_overrides_fields_of_user_config(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    write_user_config()
+    env = {
+        "OPENAI_API_KEY": "sk-env",
+        "OPENAI_MODEL": "env-model",
+        "OPENAI_BASE_URL": "http://env/v1",
+        "OPENAI_CONTEXT_WINDOW": "2000",
+        "MYAI_TOOL_OUTPUT_LINES": "5",
+    }
+    config = load_config(env=env)
+    assert config.default_model == "default"
+    assert config.tool_output_lines == 5
+    model = config.resolve()
+    assert model.model == "env-model"
+    assert model.base_url == "http://env/v1"
+    assert model.context_window == 2000
+    assert model.api_key == "sk-env"
+    assert config.resolve("other").model == "other-model"
+
+
+def test_env_base_url_alone_keeps_user_config_model(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    write_user_config()
+    config = load_config(env={"OPENAI_BASE_URL": "http://env/v1"})
+    model = config.resolve()
+    assert model.model == "file-model"
+    assert model.base_url == "http://env/v1"
+    assert model.context_window == 1000
+
+
+def test_invalid_env_override_with_user_config(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    write_user_config()
+    with pytest.raises(ConfigError, match="OPENAI_CONTEXT_WINDOW"):
+        load_config(env={"OPENAI_CONTEXT_WINDOW": "abc"})
+    with pytest.raises(ConfigError, match="MYAI_TOOL_OUTPUT_LINES"):
+        load_config(env={"MYAI_TOOL_OUTPUT_LINES": "-1"})
+
+
+def test_invalid_user_config_reports_path(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    path = write_user_config("[models.default\nmodel = 'x'\n")
+    with pytest.raises(ConfigError, match=f"不是合法的 TOML：{path}"):
+        load_config(env={})
+
+
+def test_ensure_default_config_creates_template_without_overwrite(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    path = ensure_default_config()
+    assert path == Path.home() / ".myai" / "config.toml"
+    assert path.read_text(encoding="utf-8") == DEFAULT_CONFIG_TOML
+    assert path.stat().st_mode & 0o777 == 0o600
+
+    config = load_config(env={})
+    assert config.resolve().model == "gpt-4o-mini"
+    assert config.resolve().context_window == 128000
+
+    path.write_text(USER_CONFIG_TEXT, encoding="utf-8")
+    assert ensure_default_config() == path
+    assert path.read_text(encoding="utf-8") == USER_CONFIG_TEXT
+
+
+def test_ensure_default_config_rejects_non_file(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    target = Path.home() / ".myai" / "config.toml"
+    target.mkdir(parents=True)
+    with pytest.raises(ConfigError, match="不是文件"):
+        ensure_default_config()

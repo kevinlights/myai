@@ -107,9 +107,10 @@ def load_config(
     """加载配置。
 
     path 为 None 时按顺序尝试：directory（默认当前目录）下的 myai.toml →
-    模型相关环境变量（OPENAI_MODEL / OPENAI_BASE_URL / OPENAI_CONTEXT_WINDOW）→
-    ~/.myai/config.toml → 环境变量 OPENAI_API_KEY / OPENAI_BASE_URL / OPENAI_MODEL /
-    OPENAI_CONTEXT_WINDOW 的默认回退。
+    ~/.myai/config.toml（此时 OPENAI_MODEL / OPENAI_BASE_URL /
+    OPENAI_CONTEXT_WINDOW / MYAI_TOOL_OUTPUT_LINES 按字段覆盖文件配置）→
+    环境变量回退（OPENAI_API_KEY / OPENAI_BASE_URL / OPENAI_MODEL /
+    OPENAI_CONTEXT_WINDOW / MYAI_TOOL_OUTPUT_LINES）。
     """
     env = os.environ if env is None else env
     from_user_config = False
@@ -118,8 +119,6 @@ def load_config(
         candidate = base / DEFAULT_CONFIG_FILE
         if candidate.is_file():
             path = candidate
-        elif _has_env_model_config(env):
-            return _config_from_env(env)
         else:
             user_path = default_user_config_path()
             if user_path.is_file():
@@ -136,20 +135,37 @@ def load_config(
         raise ConfigError(f"配置文件不是合法的 TOML：{path}（{exc}）") from exc
     config = _config_from_toml(data, env)
     if from_user_config:
-        raw_lines = env.get("MYAI_TOOL_OUTPUT_LINES", "")
-        if raw_lines.strip():
-            config = replace(
-                config, tool_output_lines=_parse_tool_output_lines(raw_lines)
-            )
+        config = _apply_env_overrides(config, env)
     return config
 
 
-def _has_env_model_config(env: Mapping[str, str]) -> bool:
-    """环境变量中是否显式设置了模型配置（此时沿用环境变量回退配置）。"""
-    return any(
-        (env.get(name) or "").strip()
-        for name in ("OPENAI_MODEL", "OPENAI_BASE_URL", "OPENAI_CONTEXT_WINDOW")
+def _apply_env_overrides(config: AppConfig, env: Mapping[str, str]) -> AppConfig:
+    """读取 ~/.myai/config.toml 时，用环境变量按字段覆盖默认模型和顶层配置。"""
+    overrides: dict[str, Any] = {}
+
+    model = (env.get("OPENAI_MODEL") or "").strip()
+    if model:
+        overrides["model"] = model
+    base_url = (env.get("OPENAI_BASE_URL") or "").strip()
+    if base_url:
+        overrides["base_url"] = base_url
+    context_window = _parse_context_window(env.get("OPENAI_CONTEXT_WINDOW", ""))
+    if context_window is not None:
+        overrides["context_window"] = context_window
+
+    models = dict(config.models)
+    if overrides:
+        models[config.default_model] = replace(
+            models[config.default_model], **overrides
+        )
+
+    raw_lines = env.get("MYAI_TOOL_OUTPUT_LINES", "")
+    tool_output_lines = (
+        _parse_tool_output_lines(raw_lines)
+        if raw_lines.strip()
+        else config.tool_output_lines
     )
+    return replace(config, models=models, tool_output_lines=tool_output_lines)
 
 
 def _config_from_env(env: Mapping[str, str]) -> AppConfig:
