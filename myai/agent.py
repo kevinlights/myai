@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import inspect
 import threading
 import time
 from dataclasses import dataclass
@@ -45,8 +46,10 @@ class ModelCallReporter(Protocol):
     """界面观察者：模型调用开始/结束时收到通知（可选注入 Agent）。
 
     实现方还可以额外提供 ``on_reasoning(delta: str)`` 方法，在模型流式返回
-    思考增量时收到通知，用于展示实时思考过程；以及 ``on_tool_end(info: ToolCallInfo)``
-    方法，在每次工具执行完成后收到通知，用于展示工具输出摘要。
+    思考增量时收到通知，用于展示实时思考过程；``on_token(count: int)`` 方法，
+    在流式返回输出增量时收到通知，用于展示生成速度；以及
+    ``on_tool_end(info: ToolCallInfo)`` 方法，在每次工具执行完成后收到通知，
+    用于展示工具输出摘要。
     """
 
     def on_model_start(self, turn: int) -> None:
@@ -231,13 +234,18 @@ class Agent:
             if not token.cancelled:
                 self._notify_reasoning(delta)
 
+        def emit_token(count: int) -> None:
+            if not token.cancelled:
+                self._notify_token(count)
+
         def worker() -> None:
             try:
                 stream_chat = getattr(self._client, "stream_chat", None)
                 if stream_chat is not None:
-                    result["response"] = stream_chat(
-                        snapshot, schemas, on_reasoning=emit_reasoning
-                    )
+                    kwargs: dict[str, Any] = {"on_reasoning": emit_reasoning}
+                    if _accepts_keyword(stream_chat, "on_token"):
+                        kwargs["on_token"] = emit_token
+                    result["response"] = stream_chat(snapshot, schemas, **kwargs)
                 else:
                     result["response"] = self._client.chat(snapshot, schemas)
             except BaseException as exc:  # 保留异常类型并在主线程重新抛出
@@ -264,6 +272,13 @@ class Agent:
         callback = getattr(self._reporter, "on_reasoning", None)
         if callback is not None:
             callback(delta)
+
+    def _notify_token(self, count: int) -> None:
+        if self._reporter is None:
+            return
+        callback = getattr(self._reporter, "on_token", None)
+        if callback is not None:
+            callback(count)
 
     def _notify_tool_end(self, tool_name: str, content: str) -> None:
         if self._reporter is None:
@@ -308,6 +323,17 @@ class Agent:
             return _ToolOutcome(f"Error: {exc}", executed=True)
         except Exception as exc:  # 单个工具出错不应中断整个会话
             return _ToolOutcome(f"Error: {type(exc).__name__}: {exc}", executed=True)
+
+
+def _accepts_keyword(func: Any, name: str) -> bool:
+    try:
+        parameters = inspect.signature(func).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        parameter.name == name or parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters
+    )
 
 
 def _assistant_message(response: ModelResponse) -> dict[str, Any]:

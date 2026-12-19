@@ -14,11 +14,16 @@ _SHIFT_ENTER_SEQUENCES = (
 )
 
 
+class ExpandRequested(Exception):
+    """用户在确认提示中按 Ctrl+O 请求展开或收起命令详情。"""
+
+
 def read_line(
     prompt: str,
     *,
     escape_cancels: bool = False,
     multiline: bool = False,
+    expand_toggle: bool = False,
 ) -> str:
     """读取一行输入。
 
@@ -31,6 +36,9 @@ def read_line(
     任务执行期间的输入）；方向键等 ESC 序列仍由 prompt_toolkit 正常识别。
 
     multiline=True 时（仅 TTY）启用多行输入：Enter 提交，Shift+Enter 插入换行。
+
+    expand_toggle=True 时（仅 TTY），按 Ctrl+O 会抛出 ExpandRequested，
+    供确认提示切换命令详情的折叠/展开。
     """
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         return input(prompt)
@@ -56,6 +64,11 @@ def read_line(
 
         kwargs["pre_run"] = _tune_escape_timeouts
 
+    if expand_toggle:
+        @key_bindings.add("c-o")
+        def _toggle_expand(event) -> None:
+            event.app.exit(exception=ExpandRequested())
+
     if multiline:
         @key_bindings.add("enter")
         def _submit(event) -> None:
@@ -67,7 +80,7 @@ def read_line(
 
         kwargs["multiline"] = True
 
-    if escape_cancels or multiline:
+    if escape_cancels or multiline or expand_toggle:
         kwargs["key_bindings"] = key_bindings
 
     if multiline and not escape_cancels:

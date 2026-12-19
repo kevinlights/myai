@@ -4,6 +4,7 @@ import pytest
 
 from myai.config import (
     DEFAULT_CONFIG_TOML,
+    DEFAULT_THINKING_PREVIEW_CHARS,
     ConfigError,
     ensure_default_config,
     load_config,
@@ -210,7 +211,9 @@ def test_invalid_tool_output_lines_in_toml(tmp_path, value):
 
 def test_thinking_preview_chars_default_and_toml(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    assert load_config(env={}).thinking_preview_chars == 20
+    assert (
+        load_config(env={}).thinking_preview_chars == DEFAULT_THINKING_PREVIEW_CHARS
+    )
 
     path = write(
         tmp_path / "myai.toml",
@@ -340,7 +343,7 @@ def test_ensure_default_config_creates_template_without_overwrite(tmp_path, monk
     config = load_config(env={})
     assert config.resolve().model == "gpt-4o-mini"
     assert config.resolve().context_window == 128000
-    assert config.thinking_preview_chars == 20
+    assert config.thinking_preview_chars == DEFAULT_THINKING_PREVIEW_CHARS
 
     path.write_text(USER_CONFIG_TEXT, encoding="utf-8")
     assert ensure_default_config() == path

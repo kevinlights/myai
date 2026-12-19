@@ -79,6 +79,68 @@ def test_renders_multiline_command_and_generic_request():
     assert '"x": 1' in "\n".join(outputs)
 
 
+def test_long_command_shows_head_and_tail_with_expand_hint():
+    command = "\n".join(f"echo line{i}" for i in range(1, 16))
+    approver, outputs, _ = make_approver("y")
+    approver.request(ApprovalRequest("bash", {"command": command}))
+    text = "\n".join(outputs)
+    assert "$ echo line1" in text
+    assert "echo line5" in text
+    assert "echo line11" in text
+    assert "echo line15" in text
+    assert "echo line6" not in text
+    assert "echo line10" not in text
+    assert "… 省略 5 行（按 Ctrl+O 展开查看详情）" in text
+
+
+def test_ten_lines_are_not_collapsed_but_eleven_are():
+    ten = "\n".join(f"echo line{i}" for i in range(1, 11))
+    approver, outputs, _ = make_approver("y")
+    approver.request(ApprovalRequest("bash", {"command": ten}))
+    text = "\n".join(outputs)
+    assert "省略" not in text
+    assert "echo line6" in text
+    assert "echo line10" in text
+
+    eleven = ten + "\necho line11"
+    approver, outputs, _ = make_approver("y")
+    approver.request(ApprovalRequest("bash", {"command": eleven}))
+    text = "\n".join(outputs)
+    assert "… 省略 1 行（按 Ctrl+O 展开查看详情）" in text
+    assert "echo line6" not in text
+    assert "echo line7" in text
+
+
+def test_ctrl_o_expands_and_collapses_long_command(monkeypatch):
+    import myai.approval as approval
+    from myai.console import ExpandRequested
+
+    command = "\n".join(f"echo line{i}" for i in range(1, 16))
+    calls = []
+
+    def fake_read_line(prompt, *, escape_cancels=False, expand_toggle=False):
+        calls.append((prompt, escape_cancels, expand_toggle))
+        if len(calls) == 1:
+            raise ExpandRequested()
+        if len(calls) == 2:
+            raise ExpandRequested()
+        return "y"
+
+    monkeypatch.setattr(approval, "read_line", fake_read_line)
+    outputs = []
+    approver = ConsoleApprover(output_fn=outputs.append)
+
+    decision = approver.request(ApprovalRequest("bash", {"command": command}))
+
+    assert decision.kind is DecisionKind.APPROVE
+    assert calls[0] == ("  请选择 > ", True, True)
+    text = "\n".join(outputs)
+    # 第一次 Ctrl+O 展开显示全部行，第二次再次 Ctrl+O 收起。
+    assert "echo line6" in text
+    assert text.count("（共 15 行，按 Ctrl+O 收起）") == 1
+    assert text.count("… 省略 5 行（按 Ctrl+O 展开查看详情）") == 2
+
+
 def test_renders_with_style_and_icons_when_enabled():
     from myai.ui import Style
 

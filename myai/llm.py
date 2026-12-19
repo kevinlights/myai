@@ -11,6 +11,7 @@ from .config import ConfigError, ModelConfig
 from .usage import TokenUsage
 
 ReasoningCallback = Callable[[str], None]
+TokenCallback = Callable[[int], None]
 
 
 @dataclass(frozen=True)
@@ -97,8 +98,9 @@ class OpenAIChatClient:
         tools: list[dict[str, Any]],
         *,
         on_reasoning: ReasoningCallback | None = None,
+        on_token: TokenCallback | None = None,
     ) -> ModelResponse:
-        """流式调用模型，边接收边通过 on_reasoning 回调思考增量。"""
+        """流式调用模型，边接收边回调思考增量与输出增量计数（用于估算 tok/s）。"""
         kwargs: dict[str, Any] = {
             "model": self._config.model,
             "messages": messages,
@@ -117,7 +119,7 @@ class OpenAIChatClient:
             if not _rejects_stream_options(exc):
                 raise
             stream = self._client.chat.completions.create(**kwargs)
-        return _consume_stream(stream, on_reasoning)
+        return _consume_stream(stream, on_reasoning, on_token)
 
 
 def _rejects_stream_options(exc: Exception) -> bool:
@@ -129,7 +131,9 @@ def _rejects_stream_options(exc: Exception) -> bool:
 
 
 def _consume_stream(
-    stream: Iterable[Any], on_reasoning: ReasoningCallback | None
+    stream: Iterable[Any],
+    on_reasoning: ReasoningCallback | None,
+    on_token: TokenCallback | None,
 ) -> ModelResponse:
     content_parts: list[str] = []
     reasoning_parts: list[str] = []
@@ -146,16 +150,23 @@ def _consume_stream(
         delta = getattr(choices[0], "delta", None)
         if delta is None:
             continue
+        tokens = 0
         reasoning_delta = _delta_reasoning(delta)
         if reasoning_delta:
             reasoning_parts.append(reasoning_delta)
+            tokens += 1
             if on_reasoning is not None:
                 on_reasoning(reasoning_delta)
         text = getattr(delta, "content", None)
         if isinstance(text, str) and text:
             content_parts.append(text)
+            tokens += 1
         for call in getattr(delta, "tool_calls", None) or []:
-            _merge_tool_call(tool_parts, call)
+            if _merge_tool_call(tool_parts, call):
+                tokens += 1
+        # OpenAI 标准接口不返回实时速度字段，这里按流式增量块数近似 token 数。
+        if tokens and on_token is not None:
+            on_token(tokens)
 
     tool_calls = tuple(
         ToolCall(
@@ -173,23 +184,27 @@ def _consume_stream(
     )
 
 
-def _merge_tool_call(tool_parts: dict[int, dict[str, str]], call: Any) -> None:
+def _merge_tool_call(tool_parts: dict[int, dict[str, str]], call: Any) -> bool:
     index = getattr(call, "index", None)
     if not isinstance(index, int):
         index = len(tool_parts)
     entry = tool_parts.setdefault(index, {"id": "", "name": "", "arguments": ""})
+    produced = False
     call_id = getattr(call, "id", None)
     if isinstance(call_id, str) and call_id:
         entry["id"] = call_id
     function = getattr(call, "function", None)
     if function is None:
-        return
+        return produced
     name = getattr(function, "name", None)
     if isinstance(name, str) and name:
         entry["name"] = name
+        produced = True
     arguments = getattr(function, "arguments", None)
-    if isinstance(arguments, str):
+    if isinstance(arguments, str) and arguments:
         entry["arguments"] += arguments
+        produced = True
+    return produced
 
 
 def _delta_reasoning(delta: Any) -> str:

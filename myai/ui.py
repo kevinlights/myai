@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 import unicodedata
+from collections import deque
 from typing import IO, TYPE_CHECKING, Literal
 
 from .config import DEFAULT_THINKING_PREVIEW_CHARS, DEFAULT_TOOL_OUTPUT_LINES
@@ -232,6 +233,7 @@ class ThinkingSpinner:
 
     FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
     INTERVAL = 0.1
+    RATE_WINDOW = 2.0
 
     def __init__(
         self,
@@ -248,6 +250,10 @@ class ThinkingSpinner:
         self._animate = animate
         self._preview_chars = preview_chars
         self._reasoning_tail = ""
+        self._token_times: deque[float] = deque()
+        self._token_total = 0
+        self._first_token_time: float | None = None
+        self._last_token_time: float | None = None
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -259,6 +265,10 @@ class ThinkingSpinner:
         self._started = time.perf_counter()
         with self._lock:
             self._reasoning_tail = ""
+            self._token_times.clear()
+            self._token_total = 0
+            self._first_token_time = None
+            self._last_token_time = None
         if not self._animate:
             return
         self._stop.clear()
@@ -281,6 +291,42 @@ class ThinkingSpinner:
         with self._lock:
             self._reasoning_tail = (self._reasoning_tail + delta)[-self._preview_chars :]
 
+    def count_tokens(self, count: int = 1) -> None:
+        """记录流式输出增量块数，用于估算当前生成速度（tok/s）。"""
+        if not self._animate or count <= 0:
+            return
+        now = time.perf_counter()
+        with self._lock:
+            self._token_total += count
+            if self._first_token_time is None:
+                self._first_token_time = now
+            self._last_token_time = now
+            for _ in range(count):
+                self._token_times.append(now)
+            cutoff = now - self.RATE_WINDOW
+            while self._token_times and self._token_times[0] < cutoff:
+                self._token_times.popleft()
+
+    def _token_rate(self) -> float | None:
+        with self._lock:
+            total = self._token_total
+            if total < 2:
+                return None
+            first = self._first_token_time
+            last = self._last_token_time
+            now = time.perf_counter()
+            cutoff = now - self.RATE_WINDOW
+            while self._token_times and self._token_times[0] < cutoff:
+                self._token_times.popleft()
+            times = list(self._token_times)
+        if len(times) >= 2:
+            span = times[-1] - times[0]
+            if span > 0:
+                return (len(times) - 1) / span
+        if first is not None and last is not None and last > first:
+            return (total - 1) / (last - first)
+        return None
+
     def _run(self) -> None:
         index = 0
         while not self._stop.wait(self.INTERVAL):
@@ -298,6 +344,9 @@ class ThinkingSpinner:
         elapsed = time.perf_counter() - self._started
         round_text = f"（第 {self._turn} 轮）" if self._turn > 1 else ""
         status = f"{ICON_THINK} {frame} 思考中{round_text}… {elapsed:.1f}s"
+        rate = self._token_rate()
+        if rate is not None:
+            status += f" · {rate:.1f} tok/s"
         line = self._style.thinking(status)
         preview = self._preview()
         if preview:
@@ -388,6 +437,9 @@ class ConsoleReporter:
 
     def on_reasoning(self, delta: str) -> None:
         self._spinner.update_reasoning(delta)
+
+    def on_token(self, count: int = 1) -> None:
+        self._spinner.count_tokens(count)
 
     def on_model_end(self, turn: int, info: ModelCallInfo) -> None:
         self._spinner.stop()

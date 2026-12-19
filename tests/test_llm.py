@@ -196,10 +196,13 @@ def test_stream_chat_accumulates_content_reasoning_tools_and_usage():
     fake = FakeOpenAI(chunks)
     client = OpenAIChatClient(ModelConfig("x", "m"), client=fake)
     deltas = []
+    tokens = []
     messages = [{"role": "user", "content": "hi"}]
     tools = [{"type": "function", "function": {"name": "bash"}}]
 
-    reply = client.stream_chat(messages, tools, on_reasoning=deltas.append)
+    reply = client.stream_chat(
+        messages, tools, on_reasoning=deltas.append, on_token=tokens.append
+    )
 
     assert fake.completions.requests == [
         {
@@ -211,6 +214,7 @@ def test_stream_chat_accumulates_content_reasoning_tools_and_usage():
         }
     ]
     assert deltas == ["先分析", "\n再回答"]
+    assert tokens == [1, 3, 2]
     assert reply.content == "答案"
     assert reply.reasoning == "先分析\n再回答"
     assert reply.usage == TokenUsage(prompt_tokens=100, completion_tokens=20, total_tokens=120)

@@ -331,6 +331,54 @@ def test_thinking_spinner_truncates_preview_to_available_width(monkeypatch):
     assert line.endswith("四五六七八")
 
 
+def test_thinking_spinner_shows_token_speed(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr("myai.ui.time.perf_counter", lambda: clock[0])
+    monkeypatch.setattr("myai.ui._terminal_width", lambda: 100)
+    stream = StringIO()
+    spinner = ThinkingSpinner(Style(enabled=False), stream, animate=True)
+
+    spinner.start(1)
+    spinner.count_tokens(1)
+    clock[0] = 100.5
+    spinner.count_tokens(1)
+    clock[0] = 101.0
+    spinner.count_tokens(1)
+    spinner._render(spinner.FRAMES[0])
+    spinner.stop()
+
+    line = stream.getvalue().split("\r\x1b[2K")[-2]
+    assert "2.0 tok/s" in line
+
+
+def test_thinking_spinner_token_speed_uses_cumulative_for_slow_tokens(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr("myai.ui.time.perf_counter", lambda: clock[0])
+    monkeypatch.setattr("myai.ui._terminal_width", lambda: 100)
+    stream = StringIO()
+    spinner = ThinkingSpinner(Style(enabled=False), stream, animate=True)
+
+    spinner.start(1)
+    for moment in (100.0, 105.0, 110.0):
+        clock[0] = moment
+        spinner.count_tokens(1)
+    spinner._render(spinner.FRAMES[0])
+    spinner.stop()
+
+    line = stream.getvalue().split("\r\x1b[2K")[-2]
+    assert "0.2 tok/s" in line
+
+
+def test_thinking_spinner_speed_ignored_without_animation(monkeypatch):
+    monkeypatch.setattr("myai.ui.time.perf_counter", lambda: 100.0)
+    stream = StringIO()
+    spinner = ThinkingSpinner(Style(enabled=False), stream, animate=False)
+    spinner.start(1)
+    spinner.count_tokens(5)
+    spinner.stop()
+    assert stream.getvalue() == ""
+
+
 def test_console_reporter_forwards_reasoning_and_validates_preview_chars():
     with pytest.raises(ValueError, match="thinking_preview_chars"):
         ConsoleReporter(Style(enabled=False), stream=StringIO(), thinking_preview_chars=-1)

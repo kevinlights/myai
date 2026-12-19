@@ -9,10 +9,12 @@ from enum import Enum
 from typing import Any, Callable, Mapping, Protocol
 
 from .cancel import TaskCancelled
-from .console import read_line
+from .console import ExpandRequested, read_line
 from .ui import ICON_TOOL, ICON_WARNING, Style
 
 _DEFAULT_READ_LINE = read_line
+COMMAND_PREVIEW_LINES = 10
+COMMAND_PREVIEW_EDGE_LINES = 5
 
 
 class DecisionKind(str, Enum):
@@ -53,17 +55,24 @@ class ConsoleApprover:
         self._style = style if style is not None else Style(enabled=False)
 
     def request(self, request: ApprovalRequest) -> ApprovalDecision:
-        for line in self._render(request):
-            self._output(line)
-        try:
-            answer = self._read_answer().strip()
-        except TaskCancelled:
-            # ESC：停止整个当前任务，而不是只取消这一条命令。
-            self._output("")
-            raise
-        except (EOFError, KeyboardInterrupt):
-            self._output("")
-            return ApprovalDecision(DecisionKind.CANCEL)
+        expanded = False
+        while True:
+            for line in self._render(request, expanded=expanded):
+                self._output(line)
+            try:
+                answer = self._read_answer().strip()
+            except ExpandRequested:
+                expanded = not expanded
+                self._output("")
+                continue
+            except TaskCancelled:
+                # ESC：停止整个当前任务，而不是只取消这一条命令。
+                self._output("")
+                raise
+            except (EOFError, KeyboardInterrupt):
+                self._output("")
+                return ApprovalDecision(DecisionKind.CANCEL)
+            break
         # 直接回车表示采用默认选项：允许执行
         if not answer:
             return ApprovalDecision(DecisionKind.APPROVE)
@@ -79,21 +88,24 @@ class ConsoleApprover:
         if self._input is not None:
             return self._input(prompt)
         if read_line is _DEFAULT_READ_LINE:
-            return read_line(prompt, escape_cancels=True)
-        # 测试/调用方替换了模块级 read_line：只有显式支持 escape_cancels 时才传入，
-        # 其余保持单参数调用以兼容旧替换函数。
+            return read_line(prompt, escape_cancels=True, expand_toggle=True)
+        # 测试/调用方替换了模块级 read_line：只传入其显式支持的参数，
+        # 其余保持兼容旧替换函数。
         try:
             parameters = inspect.signature(read_line).parameters.values()
         except (TypeError, ValueError):
             return read_line(prompt)
+        kwargs: dict[str, Any] = {}
         if any(parameter.name == "escape_cancels" for parameter in parameters):
-            return read_line(prompt, escape_cancels=True)
-        return read_line(prompt)
+            kwargs["escape_cancels"] = True
+        if any(parameter.name == "expand_toggle" for parameter in parameters):
+            kwargs["expand_toggle"] = True
+        return read_line(prompt, **kwargs)
 
     def _prompt(self) -> str:
         return f"  {self._style.info('请选择')} {self._style.muted('>')} "
 
-    def _render(self, request: ApprovalRequest) -> list[str]:
+    def _render(self, request: ApprovalRequest, *, expanded: bool = False) -> list[str]:
         style = self._style
         lines = [
             "",
@@ -103,10 +115,27 @@ class ConsoleApprover:
         command = request.arguments.get("command")
         if request.tool_name == "bash" and isinstance(command, str):
             command_lines = command.splitlines() or [""]
-            lines.append(f"  {ICON_TOOL} {style.command(f'$ {command_lines[0]}')}")
-            lines.extend(
-                f"    {style.command(line)}" for line in command_lines[1:]
-            )
+            collapsed = not expanded and len(command_lines) > COMMAND_PREVIEW_LINES
+            if collapsed:
+                edge = COMMAND_PREVIEW_EDGE_LINES
+                head = command_lines[:edge]
+                tail = command_lines[-edge:]
+                omitted = len(command_lines) - len(head) - len(tail)
+            else:
+                head = command_lines
+                tail = []
+                omitted = 0
+            lines.append(f"  {ICON_TOOL} {style.command(f'$ {head[0]}')}")
+            lines.extend(f"    {style.command(line)}" for line in head[1:])
+            if collapsed:
+                lines.append(
+                    f"    {style.muted(f'… 省略 {omitted} 行（按 Ctrl+O 展开查看详情）')}"
+                )
+                lines.extend(f"    {style.command(line)}" for line in tail)
+            elif expanded and len(command_lines) > COMMAND_PREVIEW_LINES:
+                lines.append(
+                    f"    {style.muted(f'（共 {len(command_lines)} 行，按 Ctrl+O 收起）')}"
+                )
         else:
             lines.append(
                 f"  {ICON_TOOL} "

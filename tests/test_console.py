@@ -255,6 +255,39 @@ def test_multiline_patches_shift_enter_sequences_and_restores(monkeypatch):
     assert ANSI_SEQUENCES["\x1b[27;2;13~"] == original_modify
 
 
+def test_tty_expand_toggle_binds_ctrl_o(monkeypatch):
+    import prompt_toolkit
+    from prompt_toolkit.keys import Keys
+
+    from myai.console import ExpandRequested
+
+    monkeypatch.setattr("sys.stdin", FakeTTY())
+    monkeypatch.setattr("sys.stdout", FakeTTY())
+    captured = {}
+
+    def fake_prompt(message, **kwargs):
+        captured.update(kwargs)
+        return "y"
+
+    monkeypatch.setattr(prompt_toolkit, "prompt", fake_prompt)
+
+    assert read_line("> ", expand_toggle=True) == "y"
+    bindings = [
+        b for b in captured["key_bindings"].bindings if b.keys == (Keys.ControlO,)
+    ]
+    assert bindings
+
+    class ExitingApp:
+        def exit(self, exception=None):
+            raise exception
+
+    class FakeEvent:
+        app = ExitingApp()
+
+    with pytest.raises(ExpandRequested):
+        bindings[0].handler(FakeEvent())
+
+
 def test_multiline_not_used_when_escape_cancels(monkeypatch):
     import prompt_toolkit
 
