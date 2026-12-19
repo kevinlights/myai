@@ -5,10 +5,16 @@ from __future__ import annotations
 import os
 import signal
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
+from ..cancel import CancelToken, TaskCancelled, current_cancel_token
 from .base import Tool, ToolError
+
+
+class _CommandTimedOut(Exception):
+    """内部信号：命令执行超过 timeout。"""
 
 
 class BashTool(Tool):
@@ -46,6 +52,9 @@ class BashTool(Tool):
 
     def execute(self, arguments: dict[str, Any]) -> str:
         command = self._command(arguments)
+        token = current_cancel_token()
+        if token is not None:
+            token.raise_if_cancelled()
         process = subprocess.Popen(
             ["bash", "-c", command],
             cwd=self.cwd,
@@ -56,17 +65,48 @@ class BashTool(Tool):
             errors="replace",
             start_new_session=True,
         )
+        deadline = time.monotonic() + self.timeout
         try:
-            stdout, stderr = process.communicate(timeout=self.timeout)
-        except subprocess.TimeoutExpired:
-            self._kill(process)
-            process.communicate()
+            stdout, stderr = self._communicate(process, token, deadline)
+        except _CommandTimedOut:
+            self._terminate(process)
             return f"Command timed out after {self.timeout:g}s and was terminated."
-        except KeyboardInterrupt:
-            self._kill(process)
-            process.communicate()
-            return "Command interrupted by user."
+        except (TaskCancelled, KeyboardInterrupt):
+            # ESC / Ctrl-C：立即结束整个进程组，并把取消信号继续向上传递，
+            # 让 Agent 取消队列中剩余的并行工具调用。
+            self._terminate(process)
+            raise
         return self._format(process.returncode, stdout, stderr)
+
+    @staticmethod
+    def _communicate(
+        process: subprocess.Popen[str],
+        token: CancelToken | None,
+        deadline: float,
+    ) -> tuple[str, str]:
+        """短间隔轮询取消信号，使 ESC 能在约 20ms 内终止命令。"""
+        while True:
+            if token is not None:
+                token.raise_if_cancelled()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _CommandTimedOut
+            try:
+                return process.communicate(timeout=min(0.02, remaining))
+            except subprocess.TimeoutExpired:
+                continue
+
+    @classmethod
+    def _terminate(cls, process: subprocess.Popen[str]) -> None:
+        cls._kill(process)
+        try:
+            process.communicate(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            try:
+                process.communicate(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
 
     @staticmethod
     def _command(arguments: dict[str, Any]) -> str:

@@ -2,18 +2,52 @@
 
 from __future__ import annotations
 
-from typing import Any, Sequence
+import threading
+import time
+from dataclasses import dataclass
+from typing import Any, Protocol, Sequence
 
 from .approval import ApprovalRequest, Approver, DecisionKind
+from .cancel import CancelToken, TaskCancelled, cancellation_scope
 from .llm import ChatModel, ModelResponse, ToolCall
 from .tools.base import Tool, ToolError, parse_arguments
-from .usage import UsageStats
+from .usage import TokenUsage, UsageStats
 
 DEFAULT_MAX_TURNS = 20
 
 
 class MaxTurnsExceeded(RuntimeError):
     """模型在限定轮数内没有给出最终回复。"""
+
+
+@dataclass(frozen=True)
+class ModelCallInfo:
+    """一次模型调用的结果摘要，用于展示思考耗时、长度与用量。"""
+
+    duration: float = 0.0
+    usage: TokenUsage | None = None
+    reasoning: str = ""
+    tool_call_count: int = 0
+    error: str | None = None
+    cancelled: bool = False
+
+
+class ModelCallReporter(Protocol):
+    """界面观察者：模型调用开始/结束时收到通知（可选注入 Agent）。"""
+
+    def on_model_start(self, turn: int) -> None:
+        ...
+
+    def on_model_end(self, turn: int, info: ModelCallInfo) -> None:
+        ...
+
+
+@dataclass(frozen=True)
+class _ToolOutcome:
+    """单次工具执行的结果；stop_queue 表示用户给出反馈，需取消队列中剩余命令。"""
+
+    content: str
+    stop_queue: bool = False
 
 
 class Agent:
@@ -27,6 +61,7 @@ class Agent:
         *,
         system_prompt: str = "",
         max_turns: int = DEFAULT_MAX_TURNS,
+        reporter: ModelCallReporter | None = None,
     ) -> None:
         if max_turns < 1:
             raise ValueError("max_turns 必须大于等于 1")
@@ -35,6 +70,7 @@ class Agent:
         self._approver = approver
         self._system_prompt = system_prompt.strip()
         self._max_turns = max_turns
+        self._reporter = reporter
         self._messages: list[dict[str, Any]] = []
         self.usage = UsageStats()
         self.reset()
@@ -51,14 +87,67 @@ class Agent:
             self._messages.append({"role": "system", "content": self._system_prompt})
         self.usage.clear_context()
 
-    def run(self, user_input: str) -> str:
-        """处理一条用户输入，返回模型的最终文本回复。"""
+    def run(self, user_input: str, *, cancel_token: CancelToken | None = None) -> str:
+        """处理一条用户输入，返回模型的最终文本回复。
+
+        cancel_token 被取消（例如用户按 ESC）时，会立即中断正在等待的模型调用、
+        正在执行的工具以及队列中剩余的并行工具调用，抛出 TaskCancelled，并保持对话历史合法。
+        """
+        token = cancel_token if cancel_token is not None else CancelToken()
+        token.raise_if_cancelled()
+        with cancellation_scope(token):
+            return self._run(user_input, token)
+
+    def _run(self, user_input: str, token: CancelToken) -> str:
         self._messages.append({"role": "user", "content": user_input})
         schemas = [tool.schema() for tool in self._tools.values()]
+        try:
+            return self._run_turns(schemas, token)
+        except (TaskCancelled, KeyboardInterrupt):
+            # 首轮等待模型回复时被取消：撤回刚才追加的 user 消息，避免留下悬空提问。
+            if self._messages and self._messages[-1].get("role") == "user":
+                self._messages.pop()
+            raise
 
-        for _ in range(self._max_turns):
-            response = self._client.chat(self._messages, schemas)
+    def _run_turns(self, schemas: list[dict[str, Any]], token: CancelToken) -> str:
+        for turn in range(1, self._max_turns + 1):
+            if self._reporter is not None:
+                self._reporter.on_model_start(turn)
+            started = time.perf_counter()
+            try:
+                response = self._call_model(self._messages, schemas, token)
+            except (TaskCancelled, KeyboardInterrupt):
+                if self._reporter is not None:
+                    self._reporter.on_model_end(
+                        turn,
+                        ModelCallInfo(
+                            duration=time.perf_counter() - started,
+                            cancelled=True,
+                        ),
+                    )
+                raise
+            except BaseException as exc:
+                if self._reporter is not None:
+                    self._reporter.on_model_end(
+                        turn,
+                        ModelCallInfo(
+                            duration=time.perf_counter() - started,
+                            error=str(exc) or type(exc).__name__,
+                        ),
+                    )
+                raise
+            duration = time.perf_counter() - started
             self.usage.record(response.usage)
+            if self._reporter is not None:
+                self._reporter.on_model_end(
+                    turn,
+                    ModelCallInfo(
+                        duration=duration,
+                        usage=response.usage,
+                        reasoning=response.reasoning,
+                        tool_call_count=len(response.tool_calls),
+                    ),
+                )
             self._messages.append(_assistant_message(response))
             if not response.tool_calls:
                 return response.content
@@ -66,52 +155,98 @@ class Agent:
             calls = response.tool_calls
             for index, call in enumerate(calls):
                 try:
-                    result = self._run_tool(call)
+                    outcome = self._run_tool(call, token)
                 except BaseException:
-                    # 即使被 Ctrl-C 等中断，也要为每个 tool_call 补齐 tool 消息，
-                    # 否则历史不合法，OpenAI 兼容接口会拒绝后续请求。
+                    # 即使被 ESC / Ctrl-C 等中断，也要为每个尚未完成的 tool_call 补齐
+                    # tool 消息，否则历史不合法，OpenAI 兼容接口会拒绝后续请求。
                     for skipped in calls[index:]:
                         self._append_tool_result(
-                            skipped.id, "Error: tool call was interrupted before completion."
+                            skipped.id,
+                            "Error: tool call was interrupted before completion.",
                         )
                     raise
-                self._append_tool_result(call.id, result)
+                self._append_tool_result(call.id, outcome.content)
+                if outcome.stop_queue:
+                    # 用户输入了反馈：不再询问/执行队列中剩余命令，补齐结果后直接让 AI 回复。
+                    for skipped in calls[index + 1:]:
+                        self._append_tool_result(
+                            skipped.id,
+                            "Not executed: the user cancelled all remaining queued commands "
+                            "after replying to an earlier command.",
+                        )
+                    break
 
         raise MaxTurnsExceeded(f"已达到最大轮数 {self._max_turns}，模型仍未给出最终回复。")
+
+    def _call_model(
+        self,
+        messages: list[dict[str, Any]],
+        schemas: list[dict[str, Any]],
+        token: CancelToken,
+    ) -> ModelResponse:
+        """在后台线程中调用模型，主线程监听取消信号以便立即返回。"""
+        token.raise_if_cancelled()
+        snapshot = list(messages)
+        result: dict[str, Any] = {}
+        done = threading.Event()
+
+        def worker() -> None:
+            try:
+                result["response"] = self._client.chat(snapshot, schemas)
+            except BaseException as exc:  # 保留异常类型并在主线程重新抛出
+                result["error"] = exc
+            finally:
+                done.set()
+
+        thread = threading.Thread(target=worker, name="myai-model-call", daemon=True)
+        thread.start()
+        while not done.wait(0.02):
+            if token.cancelled:
+                raise TaskCancelled()
+        token.raise_if_cancelled()
+        if "error" in result:
+            raise result["error"]
+        return result["response"]
 
     def _append_tool_result(self, call_id: str, content: str) -> None:
         self._messages.append({"role": "tool", "tool_call_id": call_id, "content": content})
 
-    def _run_tool(self, call: ToolCall) -> str:
+    def _run_tool(self, call: ToolCall, token: CancelToken) -> _ToolOutcome:
+        token.raise_if_cancelled()
         tool = self._tools.get(call.name)
         if tool is None:
             available = ", ".join(self._tools) or "none"
-            return f"Error: unknown tool '{call.name}'. Available tools: {available}."
+            return _ToolOutcome(f"Error: unknown tool '{call.name}'. Available tools: {available}.")
 
         try:
             arguments = parse_arguments(call.arguments)
             tool.validate(arguments)
         except ToolError as exc:
-            return f"Error: {exc}"
+            return _ToolOutcome(f"Error: {exc}")
 
         if tool.requires_approval:
+            token.raise_if_cancelled()
             decision = self._approver.request(
                 ApprovalRequest(tool_name=tool.name, arguments=arguments)
             )
             if decision.kind is DecisionKind.CANCEL:
-                return "The user cancelled this command. It was not executed."
+                return _ToolOutcome("The user cancelled this command. It was not executed.")
             if decision.kind is DecisionKind.FEEDBACK:
-                return (
-                    "The user did not allow this command to run and replied: "
-                    f"{decision.feedback}"
+                return _ToolOutcome(
+                    "The user did not allow this command to run, cancelled all remaining "
+                    f"queued commands, and replied: {decision.feedback}",
+                    stop_queue=True,
                 )
 
+        token.raise_if_cancelled()
         try:
-            return tool.execute(arguments)
+            return _ToolOutcome(tool.execute(arguments))
+        except (TaskCancelled, KeyboardInterrupt):
+            raise
         except ToolError as exc:
-            return f"Error: {exc}"
+            return _ToolOutcome(f"Error: {exc}")
         except Exception as exc:  # 单个工具出错不应中断整个会话
-            return f"Error: {type(exc).__name__}: {exc}"
+            return _ToolOutcome(f"Error: {type(exc).__name__}: {exc}")
 
 
 def _assistant_message(response: ModelResponse) -> dict[str, Any]:

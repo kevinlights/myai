@@ -23,8 +23,8 @@ class FakeOpenAI:
         self.chat = SimpleNamespace(completions=self.completions)
 
 
-def make_completion(content=None, tool_calls=None, usage=None):
-    message = SimpleNamespace(content=content, tool_calls=tool_calls)
+def make_completion(content=None, tool_calls=None, usage=None, **extra):
+    message = SimpleNamespace(content=content, tool_calls=tool_calls, **extra)
     return SimpleNamespace(choices=[SimpleNamespace(message=message)], usage=usage)
 
 
@@ -100,3 +100,30 @@ def test_usage_total_falls_back_to_sum():
     fake = FakeOpenAI(make_completion(content="hi", usage=usage))
     client = OpenAIChatClient(ModelConfig("x", "m"), client=fake)
     assert client.chat([], []).usage == TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
+
+
+@pytest.mark.parametrize("field", ["reasoning_content", "reasoning"])
+def test_parses_reasoning(field):
+    fake = FakeOpenAI(make_completion(content="答案", **{field: "  先分析问题  "}))
+    client = OpenAIChatClient(ModelConfig("x", "m"), client=fake)
+
+    reply = client.chat([{"role": "user", "content": "hi"}], [])
+
+    assert reply.reasoning == "先分析问题"
+    assert reply.content == "答案"
+
+
+def test_reasoning_content_preferred_over_reasoning():
+    fake = FakeOpenAI(make_completion(content="答案", reasoning_content="详细推理", reasoning="简短"))
+    client = OpenAIChatClient(ModelConfig("x", "m"), client=fake)
+    assert client.chat([], []).reasoning == "详细推理"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [{}, {"reasoning_content": "   "}, {"reasoning": 123}, {"reasoning_content": None}],
+)
+def test_missing_or_invalid_reasoning_is_empty(extra):
+    fake = FakeOpenAI(make_completion(content="hi", **extra))
+    client = OpenAIChatClient(ModelConfig("x", "m"), client=fake)
+    assert client.chat([], []).reasoning == ""

@@ -1,7 +1,11 @@
+import os
+import subprocess
+import threading
 import time
 
 import pytest
 
+from myai.cancel import CancelToken, TaskCancelled, cancellation_scope
 from myai.tools.base import ToolError, parse_arguments
 from myai.tools.bash import BashTool
 
@@ -80,3 +84,82 @@ def test_invalid_constructor_args(tmp_path):
         BashTool(tmp_path / "missing")
     with pytest.raises(ValueError):
         BashTool(tmp_path, timeout=0)
+
+
+def test_cancel_token_aborts_running_command(tmp_path):
+    token = CancelToken()
+
+    def cancel_later():
+        time.sleep(0.2)
+        token.cancel()
+
+    canceller = threading.Thread(target=cancel_later)
+    canceller.start()
+    start = time.monotonic()
+    try:
+        with cancellation_scope(token):
+            with pytest.raises(TaskCancelled):
+                BashTool(tmp_path, timeout=10).execute(
+                    {"command": "sleep 10; touch should-not-exist"}
+                )
+    finally:
+        canceller.join(timeout=1)
+
+    assert time.monotonic() - start < 2
+    assert not (tmp_path / "should-not-exist").exists()
+
+
+def test_pre_cancelled_token_does_not_spawn_command(tmp_path):
+    token = CancelToken()
+    token.cancel()
+
+    with cancellation_scope(token):
+        with pytest.raises(TaskCancelled):
+            BashTool(tmp_path).execute({"command": "touch nope"})
+
+    assert not (tmp_path / "nope").exists()
+
+
+def test_cancel_token_kills_child_process_group(tmp_path):
+    token = CancelToken()
+    pid_file = tmp_path / "child.pid"
+
+    def cancel_when_started():
+        deadline = time.monotonic() + 3
+        while not pid_file.exists():
+            if time.monotonic() > deadline:
+                return
+            time.sleep(0.01)
+        token.cancel()
+
+    canceller = threading.Thread(target=cancel_when_started)
+    canceller.start()
+    start = time.monotonic()
+    try:
+        with cancellation_scope(token):
+            with pytest.raises(TaskCancelled):
+                BashTool(tmp_path, timeout=20).execute(
+                    {"command": "sleep 20 & echo $! > child.pid; wait"}
+                )
+    finally:
+        canceller.join(timeout=1)
+
+    assert time.monotonic() - start < 2
+    pid = int(pid_file.read_text().strip())
+    # 整个进程组被终止：后台子进程也应很快退出，不能继续跑满 20 秒。
+    deadline = time.monotonic() + 2
+    alive = True
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            alive = False
+            break
+        stat = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True
+        ).stdout.strip()
+        if not stat or stat.startswith("Z"):
+            alive = False
+            break
+        time.sleep(0.02)
+    assert not alive

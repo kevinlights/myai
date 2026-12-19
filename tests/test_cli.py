@@ -5,6 +5,7 @@ import pytest
 
 import myai.cli as cli
 from myai.approval import ApprovalDecision, DecisionKind
+from myai.cancel import TaskCancelled
 from myai.llm import ModelResponse, ToolCall
 from myai.usage import TokenUsage
 
@@ -34,7 +35,7 @@ class FeedbackApprover:
 
 def patch_runtime(monkeypatch, model, approver_factory):
     monkeypatch.setattr(cli, "OpenAIChatClient", lambda config: model)
-    monkeypatch.setattr(cli, "ConsoleApprover", approver_factory)
+    monkeypatch.setattr(cli, "ConsoleApprover", lambda **kwargs: approver_factory())
 
 
 def test_missing_config_returns_error(tmp_path, capsys):
@@ -132,9 +133,9 @@ def test_repl_runs_turns_reset_and_exit(tmp_path, monkeypatch, capsys):
 
     out = capsys.readouterr().out
     assert code == 0
-    assert "AI > 第一轮回复" in out
+    assert "🤖 AI › 第一轮回复" in out
     assert "已清空对话上下文" in out
-    assert "AI > 第二轮回复" in out
+    assert "🤖 AI › 第二轮回复" in out
     # /reset 之后历史里只剩 system 与本轮 user 消息
     assert [m["role"] for m in fake_model.seen_messages[1]] == ["system", "user"]
 
@@ -162,7 +163,7 @@ def test_cli_params_without_config_file(tmp_path, monkeypatch):
         return FakeModel(ModelResponse(content="ok"))
 
     monkeypatch.setattr(cli, "OpenAIChatClient", factory)
-    monkeypatch.setattr(cli, "ConsoleApprover", ApproveAll)
+    monkeypatch.setattr(cli, "ConsoleApprover", lambda **kwargs: ApproveAll())
 
     code = cli.main(
         [
@@ -203,7 +204,7 @@ def test_cli_overrides_profile_config_and_shows_usage(tmp_path, monkeypatch, cap
         return fake
 
     monkeypatch.setattr(cli, "OpenAIChatClient", factory)
-    monkeypatch.setattr(cli, "ConsoleApprover", ApproveAll)
+    monkeypatch.setattr(cli, "ConsoleApprover", lambda **kwargs: ApproveAll())
 
     code = cli.main(
         [
@@ -249,7 +250,7 @@ def test_profile_and_api_key_env_override(tmp_path, monkeypatch):
         return FakeModel(ModelResponse(content="ok"))
 
     monkeypatch.setattr(cli, "OpenAIChatClient", factory)
-    monkeypatch.setattr(cli, "ConsoleApprover", ApproveAll)
+    monkeypatch.setattr(cli, "ConsoleApprover", lambda **kwargs: ApproveAll())
 
     assert cli.main(["--cwd", str(project), "--profile", "b", "--prompt", "hi"]) == 0
     config = seen[-1]
@@ -313,3 +314,185 @@ def test_repl_shows_usage_after_turn_and_with_command(tmp_path, monkeypatch, cap
     assert out.count(first) == 2  # 第一轮回答后 + /usage
     assert out.count(second) == 2  # 第二轮回答后 + /usage
     assert out.count("上下文用量：") == 4
+
+
+def _clear_openai_env(monkeypatch):
+    for name in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL", "OPENAI_CONTEXT_WINDOW"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_one_shot_prints_thinking_summary_to_stderr_not_stdout(
+    tmp_path, monkeypatch, capsys
+):
+    _clear_openai_env(monkeypatch)
+    project = tmp_path / "project"
+    project.mkdir()
+    fake_model = FakeModel(
+        ModelResponse(
+            content="答案",
+            reasoning="推理过程",
+            usage=TokenUsage(30, 10, 40),
+        )
+    )
+    patch_runtime(monkeypatch, fake_model, ApproveAll)
+
+    code = cli.main(
+        [
+            "--cwd", str(project),
+            "--model", "m",
+            "--api-key", "k",
+            "--context-window", "1000",
+            "--prompt", "hi",
+        ]
+    )
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert captured.out == "答案\n"
+    assert "💭 思考完成" in captured.err
+    assert "思考 4 字" in captured.err
+    assert "tokens 30 输入 / 10 输出" in captured.err
+    assert "📊 上下文用量：上下文 40 / 1,000 tokens（4.0%）" in captured.err
+
+
+def test_repl_prints_pretty_banner_thinking_summary_and_answer(
+    tmp_path, monkeypatch, capsys
+):
+    _clear_openai_env(monkeypatch)
+    project = tmp_path / "project"
+    project.mkdir()
+    fake_model = FakeModel(
+        ModelResponse(content="你好呀", reasoning="abcde", usage=TokenUsage(12, 5, 17))
+    )
+    patch_runtime(monkeypatch, fake_model, ApproveAll)
+    inputs = iter(["hi", "/exit"])
+    monkeypatch.setattr(cli, "read_line", lambda prompt="": next(inputs))
+
+    code = cli.main(["--cwd", str(project), "--context-window", "1000", "--color", "never"])
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "🤖 myai" in out
+    assert "📁 工作目录" in out
+    assert "💡" in out
+    assert "💭 思考完成" in out
+    assert "思考 5 字" in out
+    assert "🤖 AI › 你好呀" in out
+    assert "📊 上下文用量：" in out
+    assert "\x1b[" not in out
+
+
+def test_color_always_and_never_control_ansi_output(tmp_path, monkeypatch, capsys):
+    _clear_openai_env(monkeypatch)
+    project = tmp_path / "project"
+    project.mkdir()
+    patch_runtime(monkeypatch, FakeModel(ModelResponse(content="ok")), ApproveAll)
+    base = ["--cwd", str(project), "--model", "m", "--api-key", "k", "--prompt", "hi"]
+
+    assert cli.main([*base, "--color", "always"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "ok\n"
+    assert "\x1b[" in captured.err
+
+    patch_runtime(monkeypatch, FakeModel(ModelResponse(content="ok")), ApproveAll)
+    assert cli.main([*base, "--color", "never"]) == 0
+    captured = capsys.readouterr()
+    assert "\x1b[" not in captured.out
+    assert "\x1b[" not in captured.err
+
+
+def test_cli_wires_style_into_approval_prompt(tmp_path, monkeypatch, capsys):
+    import myai.approval as approval
+
+    _clear_openai_env(monkeypatch)
+    project = tmp_path / "project"
+    project.mkdir()
+    fake_model = FakeModel(
+        ModelResponse(
+            tool_calls=(ToolCall("c1", "bash", json.dumps({"command": "echo hi"})),)
+        ),
+        ModelResponse(content="完成"),
+    )
+    monkeypatch.setattr(cli, "OpenAIChatClient", lambda config: fake_model)
+    prompts = []
+    monkeypatch.setattr(approval, "read_line", lambda prompt: prompts.append(prompt) or "y")
+
+    code = cli.main(
+        [
+            "--cwd", str(project),
+            "--model", "m",
+            "--api-key", "k",
+            "--color", "always",
+            "--prompt", "hi",
+        ]
+    )
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "需要确认" in captured.out
+    assert "⚠️" in captured.out
+    assert "🔧" in captured.out
+    assert "\x1b[" in captured.out
+    assert len(prompts) == 1 and "\x1b[" in prompts[0]
+
+
+class CancelThenAnswerModel:
+    def __init__(self):
+        self.calls = []
+        self.cancelled_once = False
+
+    def chat(self, messages, tools):
+        self.calls.append(copy.deepcopy(messages))
+        if not self.cancelled_once:
+            self.cancelled_once = True
+            raise TaskCancelled()
+        return ModelResponse(content="恢复正常")
+
+
+def test_repl_cancelled_task_shows_message_and_continues(tmp_path, monkeypatch, capsys):
+    _clear_openai_env(monkeypatch)
+    project = tmp_path / "project"
+    project.mkdir()
+    model = CancelThenAnswerModel()
+    patch_runtime(monkeypatch, model, ApproveAll)
+    inputs = iter(["第一次", "第二次", "/exit"])
+    monkeypatch.setattr(cli, "read_line", lambda prompt="": next(inputs))
+
+    code = cli.main(
+        ["--cwd", str(project), "--model", "m", "--api-key", "k", "--color", "never"]
+    )
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "🚫 思考已取消" in captured.out
+    assert "🚫 已取消当前任务。" in captured.err
+    assert "🤖 AI › 恢复正常" in captured.out
+    assert len(model.calls) == 2
+    second_request = model.calls[1]
+    assert [m["role"] for m in second_request] == ["system", "user"]
+    assert second_request[-1]["content"] == "第二次"
+    # 被取消的首轮 user 消息不应留在上下文中。
+    assert all("第一次" not in (m.get("content") or "") for m in second_request)
+
+
+def test_one_shot_cancelled_task_returns_130_without_stdout(tmp_path, monkeypatch, capsys):
+    _clear_openai_env(monkeypatch)
+    project = tmp_path / "project"
+    project.mkdir()
+    patch_runtime(monkeypatch, CancelThenAnswerModel(), ApproveAll)
+
+    code = cli.main(
+        [
+            "--cwd", str(project),
+            "--model", "m",
+            "--api-key", "k",
+            "--prompt", "hi",
+            "--color", "never",
+        ]
+    )
+
+    captured = capsys.readouterr()
+    assert code == 130
+    assert captured.out == ""
+    assert "🚫 思考已取消" in captured.err
+    assert "🚫 已取消当前任务。" in captured.err

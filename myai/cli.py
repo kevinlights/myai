@@ -9,14 +9,26 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Sequence
 
-from .agent import DEFAULT_MAX_TURNS, Agent
-from .approval import ConsoleApprover
+from .agent import DEFAULT_MAX_TURNS, Agent, ModelCallReporter
+from .approval import ApprovalDecision, ApprovalRequest, Approver, ConsoleApprover
+from .cancel import CancelToken, EscapeController, TaskCancelled, current_cancel_token
 from .config import AppConfig, ConfigError, ModelConfig, load_config
 from .console import read_line
 from .llm import OpenAIChatClient
 from .prompt import build_system_prompt
 from .tools.bash import BashTool
-from .usage import format_usage
+from .ui import (
+    ICON_CANCEL,
+    ICON_ERROR,
+    ICON_RESET,
+    ConsoleReporter,
+    Style,
+    color_enabled,
+    format_answer,
+    format_banner,
+    format_usage_line,
+    format_user_prompt,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -65,27 +77,44 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-turns", type=_positive_int, default=None,
         help=f"单次请求内模型的最大轮数（默认 {DEFAULT_MAX_TURNS}）",
     )
+    parser.add_argument(
+        "--color", choices=("auto", "always", "never"), default="auto",
+        help="终端颜色模式：auto 自动检测 TTY/NO_COLOR，always 强制启用，never 关闭（默认 auto）",
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    style = Style(color_enabled(args.color, stream=sys.stdout))
 
     cwd = (args.cwd.expanduser() if args.cwd else Path.cwd()).resolve()
     if not cwd.is_dir():
-        print(f"错误：工作目录不存在：{cwd}", file=sys.stderr)
+        print(f"{ICON_ERROR} {style.error('错误')}：工作目录不存在：{cwd}", file=sys.stderr)
         return 2
 
+    one_shot = args.prompt is not None
+    reporter_stream = sys.stderr if one_shot else sys.stdout
+    reporter = ConsoleReporter(style, stream=reporter_stream)
+
+    controller = EscapeController()
     try:
         model = _resolve_model(load_config(args.config, directory=cwd), args)
-        agent = _build_agent(model=model, cwd=cwd, max_turns=args.max_turns)
+        agent = _build_agent(
+            model=model,
+            cwd=cwd,
+            max_turns=args.max_turns,
+            style=style,
+            reporter=reporter,
+            controller=controller,
+        )
     except (ConfigError, ValueError) as exc:
-        print(f"配置错误：{exc}", file=sys.stderr)
+        print(f"{ICON_ERROR} {style.error('配置错误')}：{exc}", file=sys.stderr)
         return 2
 
     if args.prompt is not None:
-        return _run_once(agent, model, args.prompt)
-    return _run_repl(agent, model, cwd)
+        return _run_once(agent, model, args.prompt, style, controller)
+    return _run_repl(agent, model, cwd, style, controller)
 
 
 def _positive_int(value: str) -> int:
@@ -127,48 +156,102 @@ def _resolve_model(config: AppConfig, args: argparse.Namespace) -> ModelConfig:
     return replace(profile, **overrides) if overrides else profile
 
 
-def _build_agent(*, model: ModelConfig, cwd: Path, max_turns: int | None) -> Agent:
+def _build_agent(
+    *,
+    model: ModelConfig,
+    cwd: Path,
+    max_turns: int | None,
+    style: Style | None = None,
+    reporter: ModelCallReporter | None = None,
+    controller: EscapeController | None = None,
+) -> Agent:
+    approver: Approver = ConsoleApprover(style=style)
+    if controller is not None:
+        approver = _PausingApprover(approver, controller)
     return Agent(
         client=OpenAIChatClient(model),
         tools=[BashTool(cwd=cwd)],
-        approver=ConsoleApprover(),
+        approver=approver,
         system_prompt=build_system_prompt(cwd),
         max_turns=max_turns if max_turns is not None else DEFAULT_MAX_TURNS,
+        reporter=reporter,
     )
 
 
-def _usage_line(agent: Agent, model: ModelConfig) -> str:
-    return f"上下文用量：{format_usage(agent.usage, model.context_window)}"
+class _PausingApprover:
+    """确认输入期间暂停 ESC 监听，把终端让给 prompt_toolkit；ESC 由输入层报告取消。"""
+
+    def __init__(self, approver: Approver, controller: EscapeController) -> None:
+        self._approver = approver
+        self._controller = controller
+
+    def request(self, request: ApprovalRequest) -> ApprovalDecision:
+        token = current_cancel_token()
+        if token is not None:
+            token.raise_if_cancelled()
+        with self._controller.paused():
+            if token is not None:
+                token.raise_if_cancelled()
+            try:
+                return self._approver.request(request)
+            except TaskCancelled:
+                if token is not None:
+                    token.cancel()
+                raise
 
 
-def _run_once(agent: Agent, model: ModelConfig, prompt: str) -> int:
+def _usage_line(agent: Agent, model: ModelConfig, style: Style) -> str:
+    return format_usage_line(agent.usage, model.context_window, style)
+
+
+def _run_once(
+    agent: Agent,
+    model: ModelConfig,
+    prompt: str,
+    style: Style,
+    controller: EscapeController | None = None,
+) -> int:
+    controller = controller if controller is not None else EscapeController()
+    token = CancelToken()
     try:
-        answer = agent.run(prompt)
+        with controller.watch(token):
+            answer = agent.run(prompt, cancel_token=token)
+    except TaskCancelled:
+        print(f"\n{ICON_CANCEL} {style.warning('已取消当前任务。')}", file=sys.stderr)
+        return 130
     except KeyboardInterrupt:
-        print("\n已中断。", file=sys.stderr)
+        print(f"\n{ICON_CANCEL} {style.warning('已中断。')}", file=sys.stderr)
         return 130
     except Exception as exc:
-        print(f"请求失败：{_error_text(exc)}", file=sys.stderr)
+        print(
+            f"{ICON_ERROR} {style.error('请求失败')}：{_error_text(exc)}",
+            file=sys.stderr,
+        )
         return 1
     if answer:
         print(answer)
     # 用量输出到 stderr，避免污染 stdout 中的回答
-    print(_usage_line(agent, model), file=sys.stderr)
+    print(_usage_line(agent, model, style), file=sys.stderr)
     return 0
 
 
-def _run_repl(agent: Agent, model: ModelConfig, cwd: Path) -> int:
-    window = f"，上下文窗口 {model.context_window:,}" if model.context_window else ""
-    print(f"myai · 模型 {model.name}（{model.model}{window}）· 工作目录 {cwd}")
-    print("输入 /exit 退出，/reset 清空对话上下文，/usage 查看上下文用量。")
+def _run_repl(
+    agent: Agent,
+    model: ModelConfig,
+    cwd: Path,
+    style: Style,
+    controller: EscapeController | None = None,
+) -> int:
+    controller = controller if controller is not None else EscapeController()
+    print(format_banner(model, cwd, style))
     while True:
         try:
-            text = read_line("\n你 > ").strip()
+            text = read_line(format_user_prompt(style)).strip()
         except EOFError:
             print()
             return 0
         except KeyboardInterrupt:
-            print("\n已退出。")
+            print(f"\n{style.muted('已退出。')}")
             return 0
         if not text:
             continue
@@ -176,21 +259,35 @@ def _run_repl(agent: Agent, model: ModelConfig, cwd: Path) -> int:
             return 0
         if text == "/reset":
             agent.reset()
-            print("已清空对话上下文。")
+            print(f"{ICON_RESET} {style.info('已清空对话上下文。')}")
             continue
         if text == "/usage":
-            print(_usage_line(agent, model))
+            print(_usage_line(agent, model, style))
             continue
+        token = CancelToken()
         try:
-            answer = agent.run(text)
+            with controller.watch(token):
+                answer = agent.run(text, cancel_token=token)
+        except TaskCancelled:
+            print(
+                f"\n{ICON_CANCEL} {style.warning('已取消当前任务。')}",
+                file=sys.stderr,
+            )
+            continue
         except KeyboardInterrupt:
-            print("\n已中断本次请求。", file=sys.stderr)
+            print(
+                f"\n{ICON_CANCEL} {style.warning('已中断本次请求。')}",
+                file=sys.stderr,
+            )
             continue
         except Exception as exc:
-            print(f"\n请求失败：{_error_text(exc)}", file=sys.stderr)
+            print(
+                f"\n{ICON_ERROR} {style.error('请求失败')}：{_error_text(exc)}",
+                file=sys.stderr,
+            )
             continue
-        print(f"\nAI > {answer}" if answer else "\nAI > （空回复）")
-        print(f"\n{_usage_line(agent, model)}")
+        print(format_answer(answer, style))
+        print(f"\n{_usage_line(agent, model, style)}")
 
 
 def _error_text(exc: BaseException) -> str:

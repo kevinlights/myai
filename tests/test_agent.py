@@ -1,10 +1,13 @@
 import copy
 import json
+import threading
+import time
 
 import pytest
 
 from myai.agent import Agent, MaxTurnsExceeded
 from myai.approval import ApprovalDecision, DecisionKind
+from myai.cancel import CancelToken, TaskCancelled
 from myai.llm import ModelResponse, ToolCall
 from myai.tools.base import Tool
 from myai.tools.bash import BashTool
@@ -163,6 +166,90 @@ def test_multiple_tool_calls_in_one_response(tmp_path):
     assert tool_messages[1]["content"].endswith("[stdout]\nb")
 
 
+def test_feedback_cancels_all_remaining_queued_commands(tmp_path):
+    response = ModelResponse(
+        tool_calls=(
+            ToolCall("c1", "bash", json.dumps({"command": "touch one.txt"})),
+            ToolCall("c2", "bash", json.dumps({"command": "touch two.txt"})),
+            ToolCall("c3", "bash", json.dumps({"command": "touch three.txt"})),
+        )
+    )
+    model = FakeModel(response, ModelResponse(content="收到反馈，直接回复"))
+    feedback = "不要执行这些命令，改成说明原因"
+    approver = FakeApprover(ApprovalDecision(DecisionKind.FEEDBACK, feedback))
+    agent = Agent(model, [BashTool(tmp_path)], approver)
+
+    answer = agent.run("创建三个文件")
+
+    assert answer == "收到反馈，直接回复"
+    # 只询问了一次，队列中剩余命令不再询问、也不执行
+    assert len(approver.requests) == 1
+    assert approver.requests[0].arguments == {"command": "touch one.txt"}
+    assert not (tmp_path / "one.txt").exists()
+    assert not (tmp_path / "two.txt").exists()
+    assert not (tmp_path / "three.txt").exists()
+
+    tool_messages = [m for m in agent.history if m["role"] == "tool"]
+    assert [m["tool_call_id"] for m in tool_messages] == ["c1", "c2", "c3"]
+    assert feedback in tool_messages[0]["content"]
+    assert "cancelled all remaining" in tool_messages[0]["content"]
+    for skipped in tool_messages[1:]:
+        assert "Not executed" in skipped["content"]
+        assert "cancelled all remaining" in skipped["content"]
+
+    # 第二次调用模型时一次性拿到全部 3 条 tool 结果，随后直接给出回复
+    second_messages = model.calls[1][0]
+    assert [m["role"] for m in second_messages] == ["user", "assistant", "tool", "tool", "tool"]
+
+
+def test_feedback_on_later_call_cancels_only_following_commands(tmp_path):
+    response = ModelResponse(
+        tool_calls=(
+            ToolCall("c1", "bash", json.dumps({"command": "touch first.txt"})),
+            ToolCall("c2", "bash", json.dumps({"command": "touch second.txt"})),
+            ToolCall("c3", "bash", json.dumps({"command": "touch third.txt"})),
+        )
+    )
+    model = FakeModel(response, ModelResponse(content="done"))
+    approver = FakeApprover(
+        ApprovalDecision(DecisionKind.APPROVE),
+        ApprovalDecision(DecisionKind.FEEDBACK, "后面的不要执行"),
+    )
+    agent = Agent(model, [BashTool(tmp_path)], approver)
+
+    assert agent.run("go") == "done"
+    assert (tmp_path / "first.txt").exists()
+    assert not (tmp_path / "second.txt").exists()
+    assert not (tmp_path / "third.txt").exists()
+    assert len(approver.requests) == 2  # c3 不再询问
+
+    tool_messages = [m for m in agent.history if m["role"] == "tool"]
+    assert [m["tool_call_id"] for m in tool_messages] == ["c1", "c2", "c3"]
+    assert "exit_code: 0" in tool_messages[0]["content"]
+    assert "后面的不要执行" in tool_messages[1]["content"]
+    assert "Not executed" in tool_messages[2]["content"]
+
+
+def test_cancel_does_not_skip_remaining_commands(tmp_path):
+    response = ModelResponse(
+        tool_calls=(
+            ToolCall("c1", "bash", json.dumps({"command": "touch first.txt"})),
+            ToolCall("c2", "bash", json.dumps({"command": "touch second.txt"})),
+        )
+    )
+    model = FakeModel(response, ModelResponse(content="done"))
+    approver = FakeApprover(
+        ApprovalDecision(DecisionKind.CANCEL),
+        ApprovalDecision(DecisionKind.APPROVE),
+    )
+    agent = Agent(model, [BashTool(tmp_path)], approver)
+
+    assert agent.run("go") == "done"
+    assert not (tmp_path / "first.txt").exists()
+    assert (tmp_path / "second.txt").exists()
+    assert len(approver.requests) == 2
+
+
 def test_unknown_tool_is_reported_without_approval(tmp_path):
     model = FakeModel(
         raw_call(json.dumps({"command": "ls"}), name="write_file"),
@@ -315,3 +402,279 @@ def test_reset_clears_context_usage_but_keeps_cumulative():
     agent.run("two")
     assert agent.usage.context_tokens == 66
     assert agent.usage.total_tokens == 121
+
+
+class RecordingReporter:
+    def __init__(self):
+        self.events = []
+
+    def on_model_start(self, turn):
+        self.events.append(("start", turn))
+
+    def on_model_end(self, turn, info):
+        self.events.append(("end", turn, info))
+
+
+class FailingModel:
+    def __init__(self, error):
+        self.error = error
+
+    def chat(self, messages, tools):
+        raise self.error
+
+
+def test_reporter_receives_model_call_lifecycle(tmp_path):
+    model = FakeModel(
+        ModelResponse(
+            tool_calls=(ToolCall("c1", "bash", json.dumps({"command": "true"})),),
+            usage=TokenUsage(prompt_tokens=10, completion_tokens=2, total_tokens=12),
+            reasoning="先检查环境",
+        ),
+        ModelResponse(
+            content="done",
+            usage=TokenUsage(prompt_tokens=20, completion_tokens=3, total_tokens=23),
+        ),
+    )
+    reporter = RecordingReporter()
+    agent = Agent(
+        model,
+        [BashTool(tmp_path)],
+        FakeApprover(ApprovalDecision(DecisionKind.APPROVE)),
+        reporter=reporter,
+    )
+
+    assert agent.run("go") == "done"
+
+    assert [(e[0], e[1]) for e in reporter.events] == [
+        ("start", 1),
+        ("end", 1),
+        ("start", 2),
+        ("end", 2),
+    ]
+    first = reporter.events[1][2]
+    assert first.usage == TokenUsage(prompt_tokens=10, completion_tokens=2, total_tokens=12)
+    assert first.reasoning == "先检查环境"
+    assert first.tool_call_count == 1
+    assert first.error is None
+    assert first.duration >= 0
+
+    second = reporter.events[3][2]
+    assert second.usage == TokenUsage(prompt_tokens=20, completion_tokens=3, total_tokens=23)
+    assert second.reasoning == ""
+    assert second.tool_call_count == 0
+    assert second.error is None
+
+
+def test_reporter_is_notified_when_model_call_fails():
+    reporter = RecordingReporter()
+    agent = Agent(
+        FailingModel(RuntimeError("network down")), [], FakeApprover(), reporter=reporter
+    )
+
+    with pytest.raises(RuntimeError, match="network down"):
+        agent.run("hi")
+
+    assert [(e[0], e[1]) for e in reporter.events] == [("start", 1), ("end", 1)]
+    info = reporter.events[1][2]
+    assert info.error == "network down"
+    assert info.usage is None
+    assert info.duration >= 0
+
+
+def test_reporter_error_uses_exception_type_when_message_empty():
+    reporter = RecordingReporter()
+    agent = Agent(FailingModel(TimeoutError()), [], FakeApprover(), reporter=reporter)
+
+    with pytest.raises(TimeoutError):
+        agent.run("hi")
+
+    assert reporter.events[1][2].error == "TimeoutError"
+
+
+class BlockingModel:
+    def __init__(self):
+        self.started = threading.Event()
+        self.release = threading.Event()
+
+    def chat(self, messages, tools):
+        self.started.set()
+        self.release.wait(5)
+        return ModelResponse(content="late answer")
+
+
+def test_cancel_token_interrupts_model_call_and_rolls_back_user_message():
+    model = BlockingModel()
+    reporter = RecordingReporter()
+    agent = Agent(model, [], FakeApprover(), system_prompt="SYS", reporter=reporter)
+    token = CancelToken()
+
+    def cancel_after_start():
+        assert model.started.wait(2)
+        token.cancel()
+
+    canceller = threading.Thread(target=cancel_after_start)
+    canceller.start()
+    start = time.monotonic()
+    try:
+        with pytest.raises(TaskCancelled):
+            agent.run("慢请求", cancel_token=token)
+    finally:
+        model.release.set()
+        canceller.join(timeout=1)
+
+    assert time.monotonic() - start < 1.5
+    # 模型尚未回复就被取消：撤回本轮 user 消息，历史不留下悬空提问。
+    assert agent.history == [{"role": "system", "content": "SYS"}]
+    assert [(e[0], e[1]) for e in reporter.events] == [("start", 1), ("end", 1)]
+    info = reporter.events[1][2]
+    assert info.cancelled is True
+    assert info.error is None
+
+
+class CancellingApprover:
+    def __init__(self, token):
+        self.token = token
+
+    def request(self, request):
+        self.token.cancel()
+        return ApprovalDecision(DecisionKind.APPROVE)
+
+
+def test_cancel_during_approval_skips_all_queued_tools(tmp_path):
+    response = ModelResponse(
+        tool_calls=(
+            ToolCall("c1", "bash", json.dumps({"command": "touch one.txt"})),
+            ToolCall("c2", "bash", json.dumps({"command": "touch two.txt"})),
+        )
+    )
+    model = FakeModel(response)
+    token = CancelToken()
+    approver = CancellingApprover(token)
+    agent = Agent(model, [BashTool(tmp_path)], approver)
+
+    with pytest.raises(TaskCancelled):
+        agent.run("go", cancel_token=token)
+
+    assert not (tmp_path / "one.txt").exists()
+    assert not (tmp_path / "two.txt").exists()
+    tool_messages = [m for m in agent.history if m["role"] == "tool"]
+    assert [m["tool_call_id"] for m in tool_messages] == ["c1", "c2"]
+    assert all("interrupted" in m["content"] for m in tool_messages)
+
+
+def test_cancel_token_aborts_parallel_tool_queue_and_backfills_history(tmp_path):
+    response = ModelResponse(
+        tool_calls=(
+            ToolCall("c1", "bash", json.dumps({"command": "touch first.txt"})),
+            ToolCall(
+                "c2",
+                "bash",
+                json.dumps({"command": "touch started.txt; sleep 10; touch second.txt"}),
+            ),
+            ToolCall("c3", "bash", json.dumps({"command": "touch third.txt"})),
+        )
+    )
+    model = FakeModel(response, ModelResponse(content="recovered"))
+    approver = FakeApprover(
+        ApprovalDecision(DecisionKind.APPROVE),
+        ApprovalDecision(DecisionKind.APPROVE),
+    )
+    agent = Agent(model, [BashTool(tmp_path, timeout=20)], approver)
+    token = CancelToken()
+
+    def cancel_when_second_running():
+        deadline = time.monotonic() + 3
+        while not (tmp_path / "started.txt").exists():
+            if time.monotonic() > deadline:
+                return
+            time.sleep(0.01)
+        token.cancel()
+
+    canceller = threading.Thread(target=cancel_when_second_running)
+    canceller.start()
+    start = time.monotonic()
+    try:
+        with pytest.raises(TaskCancelled):
+            agent.run("并行执行", cancel_token=token)
+    finally:
+        canceller.join(timeout=1)
+
+    assert time.monotonic() - start < 2
+    # 第一个工具已完成并保留结果；第二个被终止；第三个不再询问也不执行。
+    assert (tmp_path / "first.txt").exists()
+    assert not (tmp_path / "second.txt").exists()
+    assert not (tmp_path / "third.txt").exists()
+    assert len(approver.requests) == 2
+
+    tool_messages = [m for m in agent.history if m["role"] == "tool"]
+    assert [m["tool_call_id"] for m in tool_messages] == ["c1", "c2", "c3"]
+    assert "exit_code: 0" in tool_messages[0]["content"]
+    assert all("interrupted" in m["content"] for m in tool_messages[1:])
+
+    # 历史保持合法，后续请求仍可继续。
+    assert agent.run("接着来") == "recovered"
+    messages = model.calls[-1][0]
+    assert [m["role"] for m in messages] == [
+        "user",
+        "assistant",
+        "tool",
+        "tool",
+        "tool",
+        "user",
+    ]
+    assert messages[-1] == {"role": "user", "content": "接着来"}
+
+
+class BlockingSecondTurnModel:
+    def __init__(self):
+        self.calls = []
+        self.started = threading.Event()
+        self.release = threading.Event()
+
+    def chat(self, messages, tools):
+        self.calls.append(copy.deepcopy(messages))
+        if len(self.calls) == 1:
+            return ModelResponse(
+                tool_calls=(ToolCall("c1", "bash", json.dumps({"command": "touch done.txt"})),)
+            )
+        self.started.set()
+        self.release.wait(5)
+        return ModelResponse(content="late answer")
+
+
+def test_cancel_during_followup_model_turn_keeps_completed_tool_results(tmp_path):
+    model = BlockingSecondTurnModel()
+    reporter = RecordingReporter()
+    token = CancelToken()
+    agent = Agent(
+        model,
+        [BashTool(tmp_path)],
+        FakeApprover(ApprovalDecision(DecisionKind.APPROVE)),
+        reporter=reporter,
+    )
+
+    def cancel_later():
+        assert model.started.wait(2)
+        token.cancel()
+
+    canceller = threading.Thread(target=cancel_later)
+    canceller.start()
+    start = time.monotonic()
+    try:
+        with pytest.raises(TaskCancelled):
+            agent.run("go", cancel_token=token)
+    finally:
+        model.release.set()
+        canceller.join(timeout=1)
+
+    assert time.monotonic() - start < 1.5
+    assert (tmp_path / "done.txt").exists()
+    assert [m["role"] for m in agent.history] == ["user", "assistant", "tool"]
+    assert "exit_code: 0" in agent.history[-1]["content"]
+    assert [(e[0], e[1]) for e in reporter.events] == [
+        ("start", 1),
+        ("end", 1),
+        ("start", 2),
+        ("end", 2),
+    ]
+    assert reporter.events[-1][2].cancelled is True

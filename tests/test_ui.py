@@ -1,0 +1,182 @@
+from io import StringIO
+from pathlib import Path
+
+import pytest
+
+from myai.agent import ModelCallInfo
+from myai.config import ModelConfig
+from myai.ui import (
+    ConsoleReporter,
+    Style,
+    ThinkingSpinner,
+    color_enabled,
+    format_answer,
+    format_banner,
+    format_duration,
+    format_thinking_summary,
+    format_usage_line,
+    format_user_prompt,
+)
+from myai.usage import TokenUsage, UsageStats
+
+
+class FakeTTY:
+    def isatty(self):
+        return True
+
+
+class FakePipe:
+    def isatty(self):
+        return False
+
+
+def test_style_disabled_returns_plain_text():
+    style = Style(enabled=False)
+    assert style.bold("hello") == "hello"
+    assert style.error("boom") == "boom"
+    assert style.muted("") == ""
+
+
+def test_style_enabled_wraps_ansi_codes():
+    style = Style(enabled=True)
+    assert style.bold("hi") == "\x1b[1mhi\x1b[0m"
+    assert style.info("hi") == "\x1b[36mhi\x1b[0m"
+    assert style.error("hi") == "\x1b[1;31mhi\x1b[0m"
+
+
+def test_color_enabled_modes(monkeypatch):
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setenv("TERM", "xterm-256color")
+    assert color_enabled("auto", FakeTTY())
+    assert not color_enabled("auto", FakePipe())
+    assert color_enabled("always", FakePipe())
+    assert not color_enabled("never", FakeTTY())
+
+    monkeypatch.setenv("NO_COLOR", "1")
+    assert not color_enabled("auto", FakeTTY())
+    assert color_enabled("always", FakeTTY())
+
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setenv("TERM", "dumb")
+    assert not color_enabled("auto", FakeTTY())
+
+
+def test_color_enabled_handles_stream_without_isatty():
+    class OddStream:
+        pass
+
+    assert not color_enabled("auto", OddStream())
+
+
+@pytest.mark.parametrize(
+    ("seconds", "expected"),
+    [(0.0, "0.0s"), (0.54, "0.5s"), (59.94, "59.9s"), (60.0, "1m 0.0s"), (125.3, "2m 5.3s")],
+)
+def test_format_duration(seconds, expected):
+    assert format_duration(seconds) == expected
+
+
+def test_format_banner_with_window():
+    style = Style(enabled=False)
+    model = ModelConfig("deepseek", "deepseek-chat", context_window=64000)
+    text = format_banner(model, Path("/tmp/project"), style)
+
+    assert "🤖 myai" in text
+    assert "deepseek-chat" in text
+    assert "配置 deepseek · 上下文窗口 64,000" in text
+    assert "📁 工作目录 /tmp/project" in text
+    assert "/usage" in text
+
+
+def test_format_banner_without_window():
+    style = Style(enabled=False)
+    model = ModelConfig("local", "qwen")
+    text = format_banner(model, Path("/tmp/project"), style)
+    assert "上下文窗口" not in text
+    assert "配置 local" in text
+
+
+def test_format_prompt_and_answer():
+    style = Style(enabled=False)
+    assert format_user_prompt(style) == "\n🧑 你 › "
+    assert format_answer("你好", style) == "\n🤖 AI › 你好"
+    assert format_answer("", style) == "\n🤖 AI › （空回复）"
+
+
+def test_format_usage_line():
+    stats = UsageStats()
+    stats.record(TokenUsage(600, 100, 700))
+    text = format_usage_line(stats, 1000, Style(enabled=False))
+    assert text == (
+        "📊 上下文用量：上下文 700 / 1,000 tokens（70.0%）"
+        " · 累计 700 tokens（输入 600 / 输出 100）"
+    )
+
+
+def test_format_thinking_summary_full():
+    style = Style(enabled=False)
+    info = ModelCallInfo(
+        duration=1.234,
+        usage=TokenUsage(100, 20, 120),
+        reasoning="x" * 12,
+        tool_call_count=2,
+    )
+    text = format_thinking_summary(info, style)
+    assert text == (
+        "💭 思考完成 · 用时 1.2s · 思考 12 字"
+        " · tokens 100 输入 / 20 输出 · 请求 2 个工具调用"
+    )
+
+
+def test_format_thinking_summary_minimal_and_error():
+    style = Style(enabled=False)
+    minimal = format_thinking_summary(ModelCallInfo(duration=0.5), style)
+    assert minimal == "💭 思考完成 · 用时 0.5s"
+    assert "思考" in minimal and "tokens" not in minimal
+
+    failed = format_thinking_summary(ModelCallInfo(duration=0.5, error="boom"), style)
+    assert failed == "❌ 思考失败 · 用时 0.5s · boom"
+
+    cancelled = format_thinking_summary(ModelCallInfo(duration=0.5, cancelled=True), style)
+    assert cancelled == "🚫 思考已取消 · 用时 0.5s"
+
+
+def test_format_thinking_summary_uses_colors_when_enabled():
+    info = ModelCallInfo(duration=1.0, usage=TokenUsage(10, 2, 12))
+    text = format_thinking_summary(info, Style(enabled=True))
+    assert "\x1b[" in text
+
+
+def test_console_reporter_prints_summary_to_stream():
+    stream = StringIO()
+    reporter = ConsoleReporter(Style(enabled=False), stream=stream)
+    info = ModelCallInfo(duration=0.42, usage=TokenUsage(10, 2, 12), reasoning="abcd")
+
+    reporter.on_model_start(1)
+    reporter.on_model_end(1, info)
+
+    assert stream.getvalue() == (
+        "💭 思考完成 · 用时 0.4s · 思考 4 字 · tokens 10 输入 / 2 输出\n"
+    )
+
+
+def test_thinking_spinner_renders_and_clears_when_animated():
+    stream = StringIO()
+    spinner = ThinkingSpinner(Style(enabled=False), stream, animate=True)
+
+    spinner.start(2)
+    spinner.stop()
+
+    output = stream.getvalue()
+    assert "💭 ⠋ 思考中（第 2 轮）" in output
+    assert output.endswith("\r\x1b[2K")
+
+
+def test_thinking_spinner_is_silent_without_animation():
+    stream = StringIO()
+    spinner = ThinkingSpinner(Style(enabled=False), stream, animate=False)
+
+    spinner.start(1)
+    spinner.stop()
+
+    assert stream.getvalue() == ""

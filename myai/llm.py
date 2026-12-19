@@ -25,6 +25,7 @@ class ModelResponse:
     content: str = ""
     tool_calls: tuple[ToolCall, ...] = ()
     usage: TokenUsage | None = None
+    reasoning: str = ""
 
 
 class ChatModel(Protocol):
@@ -85,7 +86,17 @@ class OpenAIChatClient:
             content=message.content or "",
             tool_calls=tool_calls,
             usage=_parse_usage(getattr(completion, "usage", None)),
+            reasoning=_parse_reasoning(message),
         )
+
+
+def _parse_reasoning(message: Any) -> str:
+    """读取推理模型返回的思考内容（兼容 reasoning_content / reasoning 字段）。"""
+    for field in ("reasoning_content", "reasoning"):
+        value = getattr(message, field, None)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
 
 
 def _parse_usage(raw: Any) -> TokenUsage | None:

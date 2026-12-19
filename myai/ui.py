@@ -1,0 +1,225 @@
+"""终端界面展示：颜色、图标、思考进度与统计摘要。"""
+
+from __future__ import annotations
+
+import os
+import sys
+import threading
+import time
+from typing import IO, TYPE_CHECKING, Literal
+
+from .usage import UsageStats, format_usage
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from .agent import ModelCallInfo
+    from .config import ModelConfig
+
+ColorMode = Literal["auto", "always", "never"]
+
+# 图标（emoji 在主流终端均可显示）
+ICON_BRAND = "🤖"
+ICON_USER = "🧑"
+ICON_THINK = "💭"
+ICON_TOOL = "🔧"
+ICON_OK = "✅"
+ICON_CANCEL = "🚫"
+ICON_FEEDBACK = "💬"
+ICON_USAGE = "📊"
+ICON_FOLDER = "📁"
+ICON_TIP = "💡"
+ICON_ERROR = "❌"
+ICON_WARNING = "⚠️"
+ICON_RESET = "🔄"
+
+
+class Style:
+    """轻量 ANSI 样式；enabled=False 时所有方法原样返回文本。"""
+
+    def __init__(self, enabled: bool = True) -> None:
+        self.enabled = enabled
+
+    def _wrap(self, text: str, code: str) -> str:
+        if not self.enabled or not text:
+            return text
+        return f"\x1b[{code}m{text}\x1b[0m"
+
+    def bold(self, text: str) -> str:
+        return self._wrap(text, "1")
+
+    def muted(self, text: str) -> str:
+        return self._wrap(text, "90")
+
+    def brand(self, text: str) -> str:
+        return self._wrap(text, "1;36")
+
+    def user(self, text: str) -> str:
+        return self._wrap(text, "1;32")
+
+    def ai(self, text: str) -> str:
+        return self._wrap(text, "1;35")
+
+    def info(self, text: str) -> str:
+        return self._wrap(text, "36")
+
+    def thinking(self, text: str) -> str:
+        return self._wrap(text, "36")
+
+    def success(self, text: str) -> str:
+        return self._wrap(text, "1;32")
+
+    def warning(self, text: str) -> str:
+        return self._wrap(text, "1;33")
+
+    def error(self, text: str) -> str:
+        return self._wrap(text, "1;31")
+
+    def command(self, text: str) -> str:
+        return self._wrap(text, "1;33")
+
+
+def color_enabled(mode: ColorMode = "auto", stream: IO[str] | None = None) -> bool:
+    """判断是否启用颜色：always 强制开，never 强制关，auto 依据 TTY/NO_COLOR/TERM。"""
+    if mode == "always":
+        return True
+    if mode == "never":
+        return False
+    if os.environ.get("NO_COLOR") or os.environ.get("TERM") == "dumb":
+        return False
+    return _is_tty(stream if stream is not None else sys.stdout)
+
+
+def _is_tty(stream: IO[str]) -> bool:
+    try:
+        return bool(stream.isatty())
+    except (AttributeError, ValueError):
+        return False
+
+
+def format_duration(seconds: float) -> str:
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    minutes, rest = divmod(seconds, 60)
+    return f"{int(minutes)}m {rest:.1f}s"
+
+
+def format_banner(model: ModelConfig, cwd: Path, style: Style) -> str:
+    window = f" · 上下文窗口 {model.context_window:,}" if model.context_window else ""
+    lines = [
+        (
+            f"{ICON_BRAND} {style.brand('myai')} {style.muted('·')} "
+            f"模型 {style.bold(model.model)}"
+            f"{style.muted(f'（配置 {model.name}{window}）')}"
+        ),
+        f"{ICON_FOLDER} 工作目录 {style.muted(str(cwd))}",
+        f"{ICON_TIP} {style.muted('输入 /exit 退出 · /reset 清空上下文 · /usage 查看用量')}",
+        style.muted("─" * 56),
+    ]
+    return "\n".join(lines)
+
+
+def format_user_prompt(style: Style) -> str:
+    return f"\n{ICON_USER} {style.user('你')} {style.muted('›')} "
+
+
+def format_answer(answer: str, style: Style) -> str:
+    text = answer if answer else "（空回复）"
+    return f"\n{ICON_BRAND} {style.ai('AI')} {style.muted('›')} {text}"
+
+
+def format_usage_line(stats: UsageStats, context_window: int | None, style: Style) -> str:
+    return f"{ICON_USAGE} {style.info('上下文用量')}：{format_usage(stats, context_window)}"
+
+
+def format_thinking_summary(info: ModelCallInfo, style: Style) -> str:
+    """把一次模型调用的耗时、思考长度、token 用量等格式化为一行摘要。"""
+    duration = style.bold(format_duration(info.duration))
+    if info.cancelled:
+        return (
+            f"{ICON_CANCEL} {style.warning('思考已取消')} · "
+            f"{style.muted('用时')} {duration}"
+        )
+    if info.error is not None:
+        return (
+            f"{ICON_ERROR} {style.error('思考失败')} · "
+            f"{style.muted('用时')} {duration} · {style.error(info.error)}"
+        )
+    parts = [
+        f"{ICON_THINK} {style.thinking('思考完成')}",
+        f"{style.muted('用时')} {duration}",
+    ]
+    if info.reasoning:
+        parts.append(style.muted(f"思考 {len(info.reasoning):,} 字"))
+    if info.usage is not None:
+        parts.append(
+            style.muted(
+                f"tokens {info.usage.prompt_tokens:,} 输入 / {info.usage.completion_tokens:,} 输出"
+            )
+        )
+    if info.tool_call_count:
+        parts.append(style.warning(f"请求 {info.tool_call_count} 个工具调用"))
+    return " · ".join(parts)
+
+
+class ThinkingSpinner:
+    """在等待模型响应时于当前行显示旋转图标与已用时间，结束时清除该行。"""
+
+    FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+    INTERVAL = 0.1
+
+    def __init__(self, style: Style, stream: IO[str], *, animate: bool) -> None:
+        self._style = style
+        self._stream = stream
+        self._animate = animate
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._started = 0.0
+        self._turn = 1
+
+    def start(self, turn: int) -> None:
+        self._turn = turn
+        self._started = time.perf_counter()
+        if not self._animate:
+            return
+        self._stop.clear()
+        self._render(self.FRAMES[0])
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        if self._thread is not None:
+            self._stop.set()
+            self._thread.join(timeout=1.0)
+            self._thread = None
+            self._stream.write("\r\x1b[2K")
+            self._stream.flush()
+
+    def _run(self) -> None:
+        index = 0
+        while not self._stop.wait(self.INTERVAL):
+            index = (index + 1) % len(self.FRAMES)
+            self._render(self.FRAMES[index])
+
+    def _render(self, frame: str) -> None:
+        elapsed = time.perf_counter() - self._started
+        round_text = f"（第 {self._turn} 轮）" if self._turn > 1 else ""
+        text = f"{frame} 思考中{round_text}… {elapsed:.1f}s"
+        self._stream.write(f"\r\x1b[2K{self._style.thinking(f'{ICON_THINK} {text}')}")
+        self._stream.flush()
+
+
+class ConsoleReporter:
+    """Agent 模型调用回调的终端实现：展示思考中进度与思考结束摘要。"""
+
+    def __init__(self, style: Style, stream: IO[str] | None = None) -> None:
+        self._style = style
+        self._stream = stream if stream is not None else sys.stdout
+        self._spinner = ThinkingSpinner(style, self._stream, animate=_is_tty(self._stream))
+
+    def on_model_start(self, turn: int) -> None:
+        self._spinner.start(turn)
+
+    def on_model_end(self, turn: int, info: ModelCallInfo) -> None:
+        self._spinner.stop()
+        print(format_thinking_summary(info, self._style), file=self._stream)

@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable, Mapping, Protocol
 
+from .cancel import TaskCancelled
 from .console import read_line
+from .ui import ICON_TOOL, ICON_WARNING, Style
+
+_DEFAULT_READ_LINE = read_line
 
 
 class DecisionKind(str, Enum):
@@ -41,15 +46,21 @@ class ConsoleApprover:
         self,
         input_fn: Callable[[str], str] | None = None,
         output_fn: Callable[[str], None] = print,
+        style: Style | None = None,
     ) -> None:
-        self._input = input_fn if input_fn is not None else read_line
+        self._input = input_fn
         self._output = output_fn
+        self._style = style if style is not None else Style(enabled=False)
 
     def request(self, request: ApprovalRequest) -> ApprovalDecision:
         for line in self._render(request):
             self._output(line)
         try:
-            answer = self._input("  请选择 > ").strip()
+            answer = self._read_answer().strip()
+        except TaskCancelled:
+            # ESC：停止整个当前任务，而不是只取消这一条命令。
+            self._output("")
+            raise
         except (EOFError, KeyboardInterrupt):
             self._output("")
             return ApprovalDecision(DecisionKind.CANCEL)
@@ -63,20 +74,49 @@ class ConsoleApprover:
             return ApprovalDecision(DecisionKind.CANCEL)
         return ApprovalDecision(DecisionKind.FEEDBACK, feedback=answer)
 
-    @staticmethod
-    def _render(request: ApprovalRequest) -> list[str]:
-        lines = ["", f"── 需要确认：{request.tool_name} ──────────────────────────────"]
+    def _read_answer(self) -> str:
+        prompt = self._prompt()
+        if self._input is not None:
+            return self._input(prompt)
+        if read_line is _DEFAULT_READ_LINE:
+            return read_line(prompt, escape_cancels=True)
+        # 测试/调用方替换了模块级 read_line：只有显式支持 escape_cancels 时才传入，
+        # 其余保持单参数调用以兼容旧替换函数。
+        try:
+            parameters = inspect.signature(read_line).parameters.values()
+        except (TypeError, ValueError):
+            return read_line(prompt)
+        if any(parameter.name == "escape_cancels" for parameter in parameters):
+            return read_line(prompt, escape_cancels=True)
+        return read_line(prompt)
+
+    def _prompt(self) -> str:
+        return f"  {self._style.info('请选择')} {self._style.muted('>')} "
+
+    def _render(self, request: ApprovalRequest) -> list[str]:
+        style = self._style
+        lines = [
+            "",
+            f"{style.warning('──')} {ICON_WARNING} {style.warning('需要确认')}："
+            f"{style.bold(request.tool_name)} {style.warning('─' * 28)}",
+        ]
         command = request.arguments.get("command")
         if request.tool_name == "bash" and isinstance(command, str):
             command_lines = command.splitlines() or [""]
-            lines.append(f"  $ {command_lines[0]}")
-            lines.extend(f"    {line}" for line in command_lines[1:])
+            lines.append(f"  {ICON_TOOL} {style.command(f'$ {command_lines[0]}')}")
+            lines.extend(
+                f"    {style.command(line)}" for line in command_lines[1:]
+            )
         else:
-            lines.append("  " + json.dumps(dict(request.arguments), ensure_ascii=False))
+            lines.append(
+                f"  {ICON_TOOL} "
+                f"{style.command(json.dumps(dict(request.arguments), ensure_ascii=False))}"
+            )
         lines.extend(
             [
-                "──────────────────────────────────────────────────────────────",
-                "  [回车/y] 确认执行   [n] 取消执行   输入其他内容：取消并回复 AI",
+                style.muted("─" * 62),
+                f"  {style.success('[回车/y] 确认执行')}   {style.error('[n] 取消执行')}   "
+                f"{style.info('输入其他内容：取消剩余全部命令并回复 AI')}",
             ]
         )
         return lines
