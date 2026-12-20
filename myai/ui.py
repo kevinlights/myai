@@ -38,6 +38,7 @@ ICON_ERROR = "❌"
 ICON_WARNING = "⚠️"
 ICON_RESET = "🔄"
 ICON_SESSION = "🔖"
+ICON_URL = "🌐"
 
 
 class Style:
@@ -125,6 +126,10 @@ def format_banner(
             f"{ICON_BRAND} {style.brand('myai')} {style.muted('·')} "
             f"模型 {style.bold(model.model)}"
             f"{style.muted(f'（配置 {model.name}{window}）')}"
+        ),
+        (
+            f"{ICON_URL} {style.muted('Base URL')} "
+            f"{style.info(model.base_url or '未配置 (使用默认)')}"
         ),
         f"{ICON_FOLDER} 工作目录 {style.muted(str(cwd))}",
     ]
